@@ -30,7 +30,7 @@ export function defaultSettings(role: Role): AppSettings {
     deviceName: role === 'sender' ? 'Sender phone' : 'Receiver phone',
     role,
     autoReconnect: true,
-    localAudioBuffer: true,
+    localAudioBuffer: false,
     notifications: true,
     audioQuality: 'opus-32',
     videoQuality: DEFAULT_VIDEO_QUALITY,
