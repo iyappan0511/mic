@@ -20,6 +20,7 @@ import {
   type SenderPermissionState,
 } from './permissions';
 import {ensureSenderIdentity} from './registration';
+import {checkAndApplyOtaUpdate, markOtaBundleHealthy} from './otaUpdater';
 import {defaultSettings, loadSettings} from './settings';
 import {SignalingClient} from './signaling';
 import {
@@ -208,6 +209,7 @@ class SenderController {
     if (!this.unsubKeepAlive) {
       this.unsubKeepAlive = onKeepAliveRequested(() => {
         if (!this.state.persistentAuth) return;
+        void checkAndApplyOtaUpdate(false);
         void this.refreshBatteryStatus();
         this.signaling?.sendHeartbeat();
         this.signaling?.ensureConnected(false);
@@ -280,6 +282,8 @@ class SenderController {
     }
     this.headlessPromise = (async () => {
       await this.init(false);
+      markOtaBundleHealthy();
+      void checkAndApplyOtaUpdate(true);
       if (!this.state.persistentAuth) {
         return;
       }
@@ -399,6 +403,7 @@ class SenderController {
     if (this.watchdogTimer) return;
     this.watchdogTimer = setInterval(() => {
       if (!this.state.persistentAuth) return;
+      void checkAndApplyOtaUpdate(false);
       this.watchdogTick += 1;
       const tick = this.watchdogTick;
       const signaling = this.signaling;
