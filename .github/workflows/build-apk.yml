@@ -71,7 +71,7 @@ jobs:
         run: |
           UNSIGNED_APK="mobile/android/app/build/outputs/apk/sender/release/app-sender-release-unsigned.apk"
           ALIGNED_APK="Quiwe-sender-aligned.apk"
-          SIGNED_APK="Quiwe-sender-release.apk"
+          SIGNED_APK="Quen.apk"
 
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
 
@@ -96,6 +96,6 @@ jobs:
       - name: Upload Quiwe APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Quiwe-Sender-APK
-          path: Quiwe-sender-release.apk
+          name: Quen
+          path: Quen.apk
           retention-days: 14
