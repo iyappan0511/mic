@@ -9,7 +9,6 @@ import {
   View,
 } from 'react-native';
 import {useCredentials} from './src/hooks/useCredentials';
-import {useSecureMic} from './src/hooks/useSecureMic';
 import type {Route} from './src/navigation/types';
 import {DeviceManagementScreen} from './src/screens/DeviceManagementScreen';
 import {PairingScreen} from './src/screens/PairingScreen';
@@ -58,10 +57,8 @@ export default function App(): React.JSX.Element {
 function AppInner(): React.JSX.Element {
   const [route, setRoute] = useState<Route>(APP_ROLE==='sender'?{name:'sender'}:APP_ROLE==='receiver'?{name:'receiver'}:{name:'welcome'});
   const {credentials, loading, setCredentials} = useCredentials();
-  const snapshot = useSecureMic();
   const [,force]=useState(0);
   useEffect(()=>subscribeDiag(()=>force(x=>x+1)),[]);
-  const live = snapshot.status === 'live' || snapshot.status === 'listening';
 
   return (
     <SafeAreaView style={styles.root}>
@@ -77,11 +74,6 @@ function AppInner(): React.JSX.Element {
         ) : (
           <View style={styles.back} />
         )}
-        {live ? (
-          <Text style={styles.liveBadge}>
-            {snapshot.status === 'live' ? '● MIC LIVE' : '● LISTENING'}
-          </Text>
-        ) : null}
       </View>
 
       {loading ? (
