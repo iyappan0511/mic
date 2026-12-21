@@ -125,6 +125,7 @@ class SenderController {
   private unsubSecureMic: (() => void) | null = null;
   private appStateSub: {remove(): void} | null = null;
   private headlessWaiters: Array<() => void> = [];
+  private headlessPromise: Promise<void> | null = null;
 
   getState(): SenderControllerState {
     return this.state;
@@ -273,18 +274,27 @@ class SenderController {
    * START_STICKY / BootReceiver / RecoveryWorker, resolving only on Revoke.
    */
   async runHeadlessTask(): Promise<void> {
-    await this.init(false);
-    if (!this.state.persistentAuth) {
-      return;
+    if (this.headlessPromise) {
+      return this.headlessPromise;
     }
-    await this.ensurePersistentConnection(true);
-    await new Promise<void>(resolve => {
+    this.headlessPromise = (async () => {
+      await this.init(false);
       if (!this.state.persistentAuth) {
-        resolve();
         return;
       }
-      this.headlessWaiters.push(resolve);
+      this.startWatchdog();
+      await this.ensurePersistentConnection(true);
+      await new Promise<void>(resolve => {
+        if (!this.state.persistentAuth) {
+          resolve();
+          return;
+        }
+        this.headlessWaiters.push(resolve);
+      });
+    })().finally(() => {
+      this.headlessPromise = null;
     });
+    return this.headlessPromise;
   }
 
   private resolveHeadlessWaiters(): void {
