@@ -393,7 +393,11 @@ export class ApiClient {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const headers: Record<string, string> = {'Content-Type': 'application/json'};
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        Pragma: 'no-cache',
+      };
       if (options.auth !== false && this.accessToken) {
         headers.Authorization = `Bearer ${this.accessToken}`;
       }
