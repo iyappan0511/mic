@@ -42,6 +42,9 @@ object SecureMicBridge {
         contextRef = WeakReference(context)
     }
 
+    fun hasActiveReactInstance(): Boolean =
+        contextRef?.get()?.hasActiveReactInstance() == true
+
     private fun emit(event: String, params: com.facebook.react.bridge.WritableMap?) {
         val context = contextRef?.get() ?: return
         if (!context.hasActiveReactInstance()) return
@@ -144,8 +147,12 @@ object SecureMicBridge {
                 "RECORD_AUDIO must be granted before enabling the microphone.")
             return
         }
-        SecureMicForegroundService.update(context, micOn, cameraOn, receiverCount)
-        promise.resolve(true)
+        try {
+            SecureMicForegroundService.update(context, micOn, cameraOn, receiverCount)
+            promise.resolve(true)
+        } catch (_: Exception) {
+            promise.resolve(false)
+        }
     }
 
     fun stopService(context: ReactApplicationContext, promise: Promise) {
