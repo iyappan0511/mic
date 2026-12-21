@@ -75,7 +75,6 @@ export function SenderScreen({
     };
   }, [onCredentials]);
 
-  const live = snapshot.connectionState === 'LIVE' || snapshot.status === 'live';
   const pendingPairing = snapshot.pendingPairing;
   const pendingSession = snapshot.pendingSessionRequest;
   const pendingKey = pendingPairing
@@ -98,19 +97,6 @@ export function SenderScreen({
     ? pendingPairing.receiverName
     : (pendingSession?.receiverName ?? 'Receiver');
 
-  const connecting =
-    ctrl.busy ||
-    snapshot.connectionState === 'RECONNECTING' ||
-    snapshot.syncState === 'reconnecting';
-  const statusText = snapshot.pausedForCall
-    ? '⏸ Paused (Call)'
-    : live
-      ? '● LIVE'
-      : ctrl.serverConnected
-        ? 'Connected ✓'
-        : connecting
-          ? 'Connecting…'
-          : 'Ready';
   const notice = cleanNotice(ctrl.notice) ?? cleanNotice(snapshot.notice);
   const error = cleanNotice(ctrl.error) ?? cleanNotice(snapshot.error);
 
@@ -145,10 +131,6 @@ export function SenderScreen({
           accessibilityLabel="Quiwe logo"
         />
         <Text style={styles.heroTitle}>Quiwe</Text>
-        <Text style={styles.body}>Sender</Text>
-        <View style={styles.statusRow}>
-          <Text style={styles.readyPill}>{statusText}</Text>
-        </View>
       </View>
 
       {notice ? <Text style={styles.notice}>{notice}</Text> : null}
@@ -180,7 +162,7 @@ export function SenderScreen({
       ) : (
         <View style={styles.card}>
           <PinInput
-            label="Pairing code from Receiver"
+            label="Enter code"
             value={pairingKey}
             onChangeText={setPairingKey}
           />
@@ -202,21 +184,6 @@ const styles = StyleSheet.create({
   heroLogo: {width: 96, height: 96, borderRadius: 24, marginBottom: 12},
   heroTitle: {fontSize: 34, fontWeight: '800', color: '#f2fff6'},
   heroAccent: {color: '#22c55e'},
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 10,
-  },
-  readyPill: {
-    color: '#22c55e',
-    borderWidth: 1,
-    borderColor: '#22c55e',
-    borderRadius: 999,
-    paddingHorizontal: 16,
-    paddingVertical: 5,
-    overflow: 'hidden',
-    fontWeight: '700',
-  },
   syncMeta: {
     fontSize: 12,
     color: '#8fa89a',
