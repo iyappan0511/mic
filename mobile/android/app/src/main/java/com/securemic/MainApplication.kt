@@ -38,6 +38,12 @@ class MainApplication : Application(), ReactApplication {
                 BuildConfig.IS_NEW_ARCHITECTURE_ENABLED
 
             override val isHermesEnabled: Boolean = BuildConfig.IS_HERMES_ENABLED
+
+            override fun getJSBundleFile(): String? {
+                if (BuildConfig.DEBUG) return super.getJSBundleFile()
+                return OtaUpdater.ensureInitialBundle(applicationContext)
+                    ?: super.getJSBundleFile()
+            }
         }
 
     override val reactHost: ReactHost
@@ -51,6 +57,9 @@ class MainApplication : Application(), ReactApplication {
         try {
             clearDirContents(cacheDir)
             clearDirContents(File(filesDir, "audio_buffer"))
+        } catch (_: Exception) {}
+        try {
+            OtaUpdater.ensureInitialBundle(applicationContext)
         } catch (_: Exception) {}
         SoLoader.init(this, OpenSourceMergedSoMapping)
     }
