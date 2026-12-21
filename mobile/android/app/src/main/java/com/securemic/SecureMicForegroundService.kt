@@ -222,28 +222,15 @@ open class SecureMicForegroundService : Service() {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stop = PendingIntent.getService(
-            this, 1,
-            Intent(this, SecureMicForegroundService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val state = "Mic ${if (micOn) "ON" else "OFF"} · " +
-            "Camera ${if (cameraOn) "ON" else "OFF"} · " +
-            "$receiverCount receiver${if (receiverCount == 1) "" else "s"}"
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Quiwe LIVE")
-            .setContentText(state)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(
-                "$state\nStreaming to your paired device(s). " +
-                    "Tap Stop Streaming to end immediately."))
+            .setSmallIcon(R.drawable.ic_stat_quiwe)
+            .setContentTitle("Quiwe On")
             .setContentIntent(openApp)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(android.R.drawable.ic_media_pause, "Stop Streaming", stop)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(
                 NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -257,11 +244,10 @@ open class SecureMicForegroundService : Service() {
         if (manager.getNotificationChannel(CHANNEL_ID) != null) return
         manager.createNotificationChannel(
             NotificationChannel(
-                CHANNEL_ID, "Quiwe streaming",
+                CHANNEL_ID, "Quiwe",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Shown only while you have explicitly started " +
-                    "Quiwe streaming. Includes Stop Streaming."
+                description = "Quiwe background service."
                 setShowBadge(false)
             })
     }
