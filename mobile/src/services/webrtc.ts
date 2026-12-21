@@ -1206,6 +1206,14 @@ class SecureMicService {
               'Stop notification.',
           );
         }
+        if (this.snapshot.audioEnabled) {
+          await updateMicForegroundService(
+            'Quiwe',
+            true,
+            false,
+            Math.max(1, this.receivers.size),
+          );
+        }
       }
       const facing = 'rear';
       const callState = Platform.OS === 'android'
@@ -2363,19 +2371,20 @@ class SecureMicService {
       return;
     }
     const existingPc = this.peers.get(deviceId);
-    if (existingPc && !iceRestart) {
-      const st = asPeer(existingPc).signalingState;
-      // Offer already outstanding or negotiation in flight: a second
-      // createOffer/setLocalDescription is what produced duplicate
-      // offers at the receiver. Renegotiation re-enters via queue
-      // after the answer lands (state back to stable).
-      if (st === 'have-local-offer' || st === 'have-remote-offer') {
-        this.pendingReoffer.add(deviceId);
-        return;
-      }
-      if (asPeer(existingPc).connectionState === 'closed' ||
-          asPeer(existingPc).connectionState === 'failed') {
+    if (existingPc) {
+      const peerState = asPeer(existingPc).connectionState;
+      if (peerState === 'closed' || peerState === 'failed') {
         this.closePeer(deviceId);
+      } else if (!iceRestart) {
+        const st = asPeer(existingPc).signalingState;
+        // Offer already outstanding or negotiation in flight: a second
+        // createOffer/setLocalDescription is what produced duplicate
+        // offers at the receiver. Renegotiation re-enters via queue
+        // after the answer lands (state back to stable).
+        if (st === 'have-local-offer' || st === 'have-remote-offer') {
+          this.pendingReoffer.add(deviceId);
+          return;
+        }
       }
     }
     /* Stable m-line order: audio first, video second, always —
@@ -2811,13 +2820,45 @@ class SecureMicService {
     // (delay capped at 30s by reconnectDelayMs, low battery).
     const timer = setTimeout(() => {
       this.reconnectTimers.delete(deviceId);
+      const stillActive =
+        this.sessionActive ||
+        this.snapshot.receiverAudioOn ||
+        this.snapshot.receiverVideoOn;
+      if (!stillActive || !this.settings?.autoReconnect) {
+        return;
+      }
       if (this.snapshot.role === 'sender' && this.sessionActive) {
-        void this.offerToPeer(deviceId, true);
+        if (!this.signaling?.connected) {
+          this.schedulePeerReconnect(deviceId);
+          return;
+        }
+        void this.offerToPeer(deviceId, true)
+          .catch(() => undefined)
+          .finally(() => {
+            const pc = this.peers.get(deviceId);
+            const activeAfter =
+              this.sessionActive ||
+              this.snapshot.receiverAudioOn ||
+              this.snapshot.receiverVideoOn;
+            if (
+              activeAfter &&
+              this.settings?.autoReconnect &&
+              (!pc || asPeer(pc).connectionState !== 'connected')
+            ) {
+              this.schedulePeerReconnect(deviceId);
+            }
+          });
       } else if (this.snapshot.role === 'receiver') {
-        this.signaling?.sendReconnectRequest(
-          this.credentials?.deviceId ?? '',
-          this.snapshot.sessionId ?? undefined,
-        );
+        if (this.signaling?.connected) {
+          this.signaling.sendReconnectRequest(
+            this.credentials?.deviceId ?? '',
+            this.snapshot.sessionId ?? undefined,
+          );
+        }
+        const pc = this.peers.get(deviceId);
+        if (!pc || asPeer(pc).connectionState !== 'connected') {
+          this.schedulePeerReconnect(deviceId);
+        }
       }
     }, reconnectDelayMs(attempt));
     this.reconnectTimers.set(deviceId, timer);
@@ -2825,31 +2866,43 @@ class SecureMicService {
 
   private handleSignalingReconnect(): void {
     if (!this.snapshot.role) return;
+    const wasReconnecting = this.snapshot.connectionState === 'RECONNECTING';
+    const isLiveSession =
+      this.sessionActive ||
+      this.snapshot.receiverAudioOn ||
+      this.snapshot.receiverVideoOn;
     this.update({
       syncState: this.effectiveSyncState('synced'),
       lastSyncAt: Date.now(),
       reconnectAttempt: 0,
       reconnectDelayMs: null,
+      notice: null,
+      connectionState: isLiveSession ? 'LIVE' : 'ONLINE',
     });
-    if (this.snapshot.connectionState !== 'RECONNECTING') {
-      this.update({
-        connectionState: this.sessionActive ? 'LIVE' : 'ONLINE',
-      });
-      return;
-    }
-    this.update({notice: null});
     if (this.snapshot.role === 'sender' && this.sessionActive) {
       if (this.bufferingInFlight) {
         void this.stopLocalAudioBufferAndRestore();
       }
       for (const receiver of this.receivers.values()) {
-        if (receiver.connected) {
+        const pc = this.peers.get(receiver.deviceId);
+        const peerState = pc ? asPeer(pc).connectionState : null;
+        if (
+          receiver.connected ||
+          (wasReconnecting && peerState !== 'connected') ||
+          peerState === 'disconnected' ||
+          peerState === 'failed'
+        ) {
           void this.offerToPeer(receiver.deviceId, true);
         }
       }
       this.restoreTracksAfterReconnect();
       this.update({connectionState: 'LIVE'});
-    } else if (this.snapshot.role === 'receiver') {
+    } else if (
+      this.snapshot.role === 'receiver' &&
+      (wasReconnecting ||
+        this.snapshot.receiverAudioOn ||
+        this.snapshot.receiverVideoOn)
+    ) {
       this.signaling?.sendReconnectRequest(
         this.credentials?.deviceId ?? '',
         this.snapshot.sessionId ?? undefined,
