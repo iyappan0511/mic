@@ -1,0 +1,57 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- SecureMic Sender ONLY: microphone + camera capture. Runtime
+         permissions are requested only after the explicit Start tap.
+         No WAKE_LOCK: the foreground service + WorkManager deferred
+         recovery cover the need without holding the CPU awake. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Partial wake lock held only while the FGS is live, so screen
+         lock / battery saver do not freeze signaling+capture. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove" />
+
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.front" android:required="false" />
+
+    <application>
+        <!-- Starts after explicit code+Allow Connect / stream start.
+             START_STICKY + stopWithTask=false: swipe-close, lock and
+             battery saver must not kill the persistent connection;
+             only Stop (stream) / Revoke (persistence) end it.
+             Android 14+ typed FGS; privacy indicators stay visible. -->
+        <service
+            android:name=".SecureMicForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging|microphone|camera"
+            android:stopWithTask="false" />
+
+        <!-- Boot recovery for a persistently paired sender only
+             (paired flag set on Connect, cleared on Revoke): starts
+             FGS + opens app so JS auto-reconnects, no code/Allow.
+             directBootAware so LOCKED_BOOT_COMPLETED can schedule
+             deferred recovery before first unlock; only a
+             non-sensitive flag is read in Direct Boot. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true"
+            android:directBootAware="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

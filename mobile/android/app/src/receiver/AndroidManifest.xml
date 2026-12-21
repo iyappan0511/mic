@@ -1,0 +1,27 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- SecureMic Receiver: deliberately NO RECORD_AUDIO, CAMERA,
+         FOREGROUND_SERVICE_MICROPHONE/CAMERA, or RECEIVE_BOOT_COMPLETED.
+         It only receives/plays paired audio+video over the network.
+         (Capture classes exist in shared code but are not declared in
+         this manifest and cannot obtain permissions they do not hold.)
+         Library-merged capture/boot/wake permissions are stripped below;
+         USE_BIOMETRIC (keychain identity unlock) is intentionally kept. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <!-- RECORD_AUDIO only for AudioPlaybackCapture when user taps Record
+         (captures this app's incoming stream audio, not the mic). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.CAMERA" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" tools:node="remove" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" tools:node="remove" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove" />
+    <application>
+        <service android:name=".QuickshareRecordService" android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+    </application>
+</manifest>

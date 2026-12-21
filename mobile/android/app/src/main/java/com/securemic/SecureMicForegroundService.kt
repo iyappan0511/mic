@@ -1,0 +1,321 @@
+package com.securemic
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.net.wifi.WifiManager
+import androidx.core.app.NotificationCompat
+
+/**
+ * Foreground service for an explicitly started Sender audio/video stream.
+ *
+ * Anti-hidden-operation properties (do not weaken):
+ *  - Starts ONLY with [EXTRA_EXPLICIT_USER_START]=true, set only by the RN
+ *    bridge after the user tapped Start in the foreground UI and the
+ *    RECORD_AUDIO / CAMERA runtime permissions were already granted.
+ *    Android 12+ also blocks background FGS starts; Android 14+ requires
+ *    the typed permissions declared in the sender flavor manifest.
+ *  - Persistent, non-dismissible notification: "Quickshare 2.0 LIVE" with
+ *    Mic ON/OFF, Camera ON/OFF, receiver count and a Stop Streaming
+ *    action. Android's own mic/camera privacy indicators are never hidden.
+ *  - START_STICKY + stopWithTask=false: swipe from Recents keeps it
+ *    alive; only explicit Stop/Revoke stops it and tells JS to tear
+ *    down tracks and peer connections.
+ *  - This service holds no camera/mic itself; capture lives in WebRTC/JS.
+ *    It only keeps the process alive and visible to the user.
+ */
+open class SecureMicForegroundService : Service() {
+
+    private var micOn = false
+    private var cameraOn = false
+    private var receiverCount = 0
+    private var started = false
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /** Partial wake + low-latency wifi lock while live: screen lock and
+     * battery saver (50%/10%) must not freeze capture/signaling.
+     * Released on Stop/destroy. Notification stays visible. */
+    private fun acquireLocks() {
+        try {
+            if (wakeLock?.isHeld != true) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, "Quickshare::streaming"
+                ).apply { setReferenceCounted(false); acquire() }
+            }
+        } catch (_: Exception) {}
+        try {
+            if (wifiLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL
+                wifiLock = wm.createWifiLock(mode, "Quickshare::streaming")
+                    .apply { setReferenceCounted(false); acquire() }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseLocks() {
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
+        wakeLock = null; wifiLock = null
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> stopStreaming()
+            ACTION_UPDATE -> {
+                if (!started && !restorePersistedStart()) {
+                    stopSelf(); return START_STICKY
+                }
+                applyState(intent)
+                notifyNow()
+            }
+            ACTION_START -> {
+                if (intent.getBooleanExtra(EXTRA_EXPLICIT_USER_START, false) != true) {
+                    // Never auto-activate: no explicit user start, no service.
+                    stopSelf()
+                    return START_STICKY
+                }
+                applyState(intent)
+                started = true
+                isServiceRunning = true
+                persistStart()
+                acquireLocks()
+                startForegroundCompat(buildNotification())
+            }
+            else -> {
+                /* START_STICKY restart after process kill arrives with a
+                 * null intent. Stopping here (old behaviour) defeated
+                 * stickiness entirely. Restore only if a previous
+                 * explicit/persistent start was persisted and not
+                 * stopped/revoked since. */
+                if (!restorePersistedStart()) stopSelf()
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun persistStart() {
+        try {
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_STARTED, true)
+                .putBoolean(KEY_MIC_ON, micOn)
+                .putBoolean(KEY_CAMERA_ON, cameraOn)
+                .putInt(KEY_RECEIVER_COUNT, receiverCount)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun restorePersistedStart(): Boolean {
+        return try {
+            val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_STARTED, false)) return false
+            micOn = prefs.getBoolean(KEY_MIC_ON, true)
+            cameraOn = prefs.getBoolean(KEY_CAMERA_ON, true)
+            receiverCount = prefs.getInt(KEY_RECEIVER_COUNT, 1)
+            started = true
+            isServiceRunning = true
+            acquireLocks()
+            startForegroundCompat(buildNotification())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun clearPersistedStart() {
+        try {
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_STARTED, false).apply()
+        } catch (_: Exception) {}
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swipe from Recents must NOT kill a connected sender: keep the
+        // foreground service (and process) alive. Only explicit Stop /
+        // Revoke ends it. Some OEMs still force-stop; JS guide tells the
+        // user to lock the app in Recents.
+        if (started) {
+            try { start(this, micOn, cameraOn, receiverCount) } catch (_: Exception) {}
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        /* Explicit stopService (Revoke/JS stop) lands here: do not let
+         * a later sticky restart resurrect it. A hard process kill
+         * does not run onDestroy, so persisted start survives that. */
+        if (started) clearPersistedStart()
+        started = false
+        isServiceRunning = false
+        super.onDestroy()
+    }
+
+    private fun applyState(intent: Intent) {
+        micOn = intent.getBooleanExtra(EXTRA_MIC_ON, micOn)
+        cameraOn = intent.getBooleanExtra(EXTRA_CAMERA_ON, cameraOn)
+        receiverCount = intent.getIntExtra(EXTRA_RECEIVER_COUNT, receiverCount)
+            .coerceAtLeast(0)
+    }
+
+    private fun stopStreaming() {
+        releaseLocks()
+        clearPersistedStart()
+        started = false
+        isServiceRunning = false
+        SecureMicBridge.emitStopRequested()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun serviceTypes(): Int {
+        var types = 0
+        if (micOn) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (cameraOn) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (types == 0) {
+            types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+        }
+        return types
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, serviceTypes())
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun notifyNow() {
+        // Re-assert foreground state so a mic->camera type change is
+        // registered with the OS (and its privacy indicators).
+        startForegroundCompat(buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+            ?: Intent(this, MainActivity::class.java)
+        val openApp = PendingIntent.getActivity(
+            this, 0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getService(
+            this, 1,
+            Intent(this, SecureMicForegroundService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val state = "Mic ${if (micOn) "ON" else "OFF"} · " +
+            "Camera ${if (cameraOn) "ON" else "OFF"} · " +
+            "$receiverCount receiver${if (receiverCount == 1) "" else "s"}"
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Quiwe LIVE")
+            .setContentText(state)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                "$state\nStreaming to your paired device(s). " +
+                    "Tap Stop Streaming to end immediately."))
+            .setContentIntent(openApp)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(android.R.drawable.ic_media_pause, "Stop Streaming", stop)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(
+                NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID, "Quiwe streaming",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Shown only while you have explicitly started " +
+                    "Quiwe streaming. Includes Stop Streaming."
+                setShowBadge(false)
+            })
+    }
+
+    companion object {
+        @Volatile
+        var isServiceRunning: Boolean = false
+            private set
+
+        const val ACTION_START = "com.securemic.action.START_STREAMING"
+        const val ACTION_UPDATE = "com.securemic.action.UPDATE_STREAMING"
+        const val ACTION_STOP = "com.securemic.action.STOP_STREAMING"
+        const val EXTRA_EXPLICIT_USER_START = "explicitUserStart"
+        const val EXTRA_MIC_ON = "micOn"
+        const val EXTRA_CAMERA_ON = "cameraOn"
+        const val EXTRA_RECEIVER_COUNT = "receiverCount"
+        private const val CHANNEL_ID = "securemic_streaming"
+        private const val NOTIFICATION_ID = 1001
+        private const val PREFS = "securemic_fgs"
+        private const val KEY_STARTED = "started"
+        private const val KEY_MIC_ON = "micOn"
+        private const val KEY_CAMERA_ON = "cameraOn"
+        private const val KEY_RECEIVER_COUNT = "receiverCount"
+
+        /** Explicit user start only — callers must have checked permissions. */
+        fun start(context: Context, micOn: Boolean, cameraOn: Boolean, receiverCount: Int) {
+            val intent = Intent(context, SecureMicForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_EXPLICIT_USER_START, true)
+                putExtra(EXTRA_MIC_ON, micOn)
+                putExtra(EXTRA_CAMERA_ON, cameraOn)
+                putExtra(EXTRA_RECEIVER_COUNT, receiverCount)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun update(context: Context, micOn: Boolean, cameraOn: Boolean, receiverCount: Int) {
+            val intent = Intent(context, SecureMicForegroundService::class.java).apply {
+                action = ACTION_UPDATE
+                putExtra(EXTRA_MIC_ON, micOn)
+                putExtra(EXTRA_CAMERA_ON, cameraOn)
+                putExtra(EXTRA_RECEIVER_COUNT, receiverCount)
+            }
+            // Plain startService: service is already foreground; if it is
+            // not running, onStartCommand stops it again immediately.
+            context.startService(intent)
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, SecureMicForegroundService::class.java))
+        }
+    }
+}

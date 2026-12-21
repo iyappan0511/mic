@@ -1,0 +1,13 @@
+node_modules/
+mobile/node_modules/
+mobile/package-lock.json
+mobile/android/local.properties
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+*.apk
+*.aab
+*.keystore
+*.jks
+*.log
+.DS_Store

@@ -1,0 +1,90 @@
+name: Build Quiwe Sender APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Android SDK 35 & NDK 26
+        uses: android-actions/setup-android@v3
+
+      - name: Install required SDK components
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;26.3.11579264"
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Install npm dependencies
+        working-directory: mobile
+        run: npm install
+
+      - name: Prepare Android Gradle build
+        run: |
+          rm -f mobile/android/local.properties
+          chmod +x mobile/android/gradlew
+
+      - name: Build Quiwe Sender Release APK
+        working-directory: mobile/android
+        run: ./gradlew assembleSenderRelease --no-daemon
+
+      - name: Sign Release APK
+        run: |
+          UNSIGNED_APK="mobile/android/app/build/outputs/apk/sender/release/app-sender-release-unsigned.apk"
+          ALIGNED_APK="Quiwe-sender-aligned.apk"
+          SIGNED_APK="Quiwe-sender-release.apk"
+
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          keytool -genkeypair -v \
+            -keystore ci-release.keystore \
+            -alias quiwe \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass quiwe123 \
+            -keypass quiwe123 \
+            -dname "CN=Quiwe, OU=Mobile, O=Quiwe, L=Chennai, ST=TN, C=IN"
+
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks ci-release.keystore \
+            --ks-pass pass:quiwe123 \
+            --ks-key-alias quiwe \
+            --key-pass pass:quiwe123 \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+      - name: Upload Quiwe APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quiwe-Sender-APK
+          path: Quiwe-sender-release.apk
+          retention-days: 14

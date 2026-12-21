@@ -1,0 +1,87 @@
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "com.facebook.react"
+
+react {
+    autolinkLibrariesWithApp()
+}
+
+android {
+    namespace "com.securemic"
+    compileSdk rootProject.ext.compileSdkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    ndkVersion rootProject.ext.ndkVersion
+
+    defaultConfig {
+        // Overridden per flavor below (sender/receiver are separate apps).
+        applicationId "com.securemic"
+        minSdk rootProject.ext.minSdkVersion
+        targetSdk rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "0.1.0"
+        // arm64-v8a only: covers virtually all modern phones and cuts the
+        // universal APK from ~170MB to a fraction (no x86/x86_64/armeabi libs).
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    // Two separate apps/APKs from one codebase:
+    //   ./gradlew assembleSenderDebug   -> com.securemic.sender
+    //   ./gradlew assembleReceiverDebug -> com.securemic.receiver
+    flavorDimensions "role"
+    productFlavors {
+        sender {
+            dimension "role"
+            applicationId "com.securemic.sender"
+            buildConfigField "String", "APP_ROLE", '\"sender\"'
+        }
+        receiver {
+            dimension "role"
+            applicationId "com.securemic.receiver"
+            buildConfigField "String", "APP_ROLE", '\"receiver\"'
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    buildTypes {
+        debug {
+            buildConfigField "boolean", "IS_NEW_ARCHITECTURE_ENABLED", "true"
+            buildConfigField "boolean", "IS_HERMES_ENABLED", "true"
+        }
+        release {
+            // TODO(release): add a real signingConfig; do not ship the debug key.
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+            buildConfigField "boolean", "IS_NEW_ARCHITECTURE_ENABLED", "true"
+            buildConfigField "boolean", "IS_HERMES_ENABLED", "true"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    packagingOptions {
+        pickFirsts += ["**/libc++_shared.so", "**/libfbjni.so"]
+    }
+}
+
+dependencies {
+    implementation("com.facebook.react:react-android")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
+    // NotificationCompat + ContextCompat for the mic foreground service.
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    // Deferred post-boot recovery only (never continuous streaming).
+    implementation("androidx.work:work-runtime:2.9.0")
+    if (hermesEnabled.toBoolean()) {
+        implementation("com.facebook.react:hermes-android")
+    }
+}
