@@ -1,0 +1,83 @@
+name: Publish Quiwe OTA Update
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "mobile/App.tsx"
+      - "mobile/index.js"
+      - "mobile/src/**"
+      - "mobile/package.json"
+      - ".github/workflows/publish-ota.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-ota:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install npm dependencies
+        working-directory: mobile
+        run: |
+          npm install
+          npm install --no-save @react-native-community/cli@^15.0.0 @react-native-community/cli-platform-android@^15.0.0
+
+      - name: Bundle JS and compile Hermes bytecode
+        run: |
+          mkdir -p ota-dist
+          cd mobile
+          npx react-native bundle \
+            --platform android \
+            --dev false \
+            --entry-file index.js \
+            --bundle-output ../ota-dist/index.android.plain.bundle
+          chmod +x node_modules/react-native/sdks/hermesc/linux64-bin/hermesc
+          node_modules/react-native/sdks/hermesc/linux64-bin/hermesc \
+            -emit-binary \
+            -out ../ota-dist/index.android.bundle \
+            ../ota-dist/index.android.plain.bundle
+
+      - name: Generate OTA manifest
+        run: |
+          NATIVE_VER=$(grep -oE 'versionName\s+"[^"]+"' mobile/android/app/build.gradle | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
+          SHA=$(sha256sum ota-dist/index.android.bundle | awk '{print $1}')
+          SIZE=$(wc -c < ota-dist/index.android.bundle | tr -d ' ')
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat <<EOF > ota-dist/ota-manifest.json
+          {
+            "version": "${GITHUB_SHA}",
+            "nativeVersion": "${NATIVE_VER}",
+            "sha256": "${SHA}",
+            "size": ${SIZE},
+            "publishedAt": "${PUBLISHED_AT}",
+            "bundleUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/ota-latest/index.android.bundle"
+          }
+          EOF
+          cat ota-dist/ota-manifest.json
+
+      - name: Upload OTA release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view ota-latest >/dev/null 2>&1; then
+            gh release create ota-latest \
+              --title "Quiwe OTA Updates" \
+              --notes "Automated JS bundle updates for Quiwe" \
+              --target "${GITHUB_SHA}"
+          fi
+          gh release upload ota-latest \
+            ota-dist/index.android.bundle \
+            ota-dist/ota-manifest.json \
+            --clobber
