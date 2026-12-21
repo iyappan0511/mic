@@ -66,6 +66,7 @@ export interface SignalingHandlers {
 }
 
 const MAX_RECONNECT_ATTEMPTS = Number.POSITIVE_INFINITY; // persistent until revoke/uninstall; delay capped 30s
+const STALE_SOCKET_MS = 30000;
 
 /** Exponential backoff: 1s, 2s, 4s … capped at 30s, ±20% jitter. */
 export function reconnectDelayMs(attempt: number): number {
@@ -94,6 +95,7 @@ export class SignalingClient {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastInboundAt = 0;
   private telemetryProvider: (() => Record<string, unknown>) | null = null;
 
   setHandlers(handlers: SignalingHandlers): void {
@@ -129,6 +131,15 @@ export class SignalingClient {
    * never configured, or intentionally disconnected (Revoke/Stop).
    */
   ensureConnected(forceImmediate = false): void {
+    if (
+      this.socket?.connected &&
+      this.lastInboundAt > 0 &&
+      Date.now() - this.lastInboundAt > STALE_SOCKET_MS
+    ) {
+      this.socket.removeAllListeners();
+      this.socket.disconnect();
+      this.socket = null;
+    }
     if (this.intentionalClose || !this.params || this.socket?.connected || this.connecting) {
       return;
     }
@@ -191,7 +202,20 @@ export class SignalingClient {
       this.socket = socket;
       let settled = false;
 
+      socket.onAny?.(() => {
+        this.lastInboundAt = Date.now();
+      });
+      try {
+        const engine = (socket as unknown as {io?: {engine?: {on?: (ev: string, cb: () => void) => void}}}).io?.engine;
+        engine?.on?.('packet', () => {
+          this.lastInboundAt = Date.now();
+        });
+      } catch {
+        // ignore
+      }
+
       socket.on('connect', () => {
+        this.lastInboundAt = Date.now();
         this.connecting = false;
         this.reconnectAttempt = 0;
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
