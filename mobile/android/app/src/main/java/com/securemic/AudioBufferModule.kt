@@ -244,6 +244,12 @@ class AudioBufferModule(reactContext: ReactApplicationContext) :
     override fun invalidate() {
         releaseRecorder()
         stopPlayer()
+        try {
+            bufferDir().listFiles()?.forEach { it.delete() }
+            reactApplicationContext.cacheDir.listFiles()?.forEach {
+                if (it.name.startsWith("replay-")) it.delete()
+            }
+        } catch (_: Exception) {}
         super.invalidate()
     }
 
