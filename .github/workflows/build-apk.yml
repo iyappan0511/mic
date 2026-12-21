@@ -58,10 +58,14 @@ jobs:
         run: |
           rm -f mobile/android/local.properties
           chmod +x mobile/android/gradlew
+          mkdir -p ~/.gradle
+          printf 'org.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=768m\n' > ~/.gradle/gradle.properties
 
       - name: Build Quiwe Sender Release APK
         working-directory: mobile/android
-        run: ./gradlew assembleSenderRelease --no-daemon
+        env:
+          GRADLE_OPTS: -Xmx3072m -XX:MaxMetaspaceSize=768m
+        run: ./gradlew assembleSenderRelease --no-daemon --max-workers=2
 
       - name: Sign Release APK
         run: |
