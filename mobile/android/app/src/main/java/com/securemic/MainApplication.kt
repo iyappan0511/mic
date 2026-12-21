@@ -1,6 +1,7 @@
 package com.securemic
 
 import android.app.Application
+import java.io.File
 import com.facebook.react.PackageList
 import com.facebook.react.ReactApplication
 import com.facebook.react.ReactHost
@@ -47,6 +48,20 @@ class MainApplication : Application(), ReactApplication {
 
     override fun onCreate() {
         super.onCreate()
+        try {
+            clearDirContents(cacheDir)
+            clearDirContents(File(filesDir, "audio_buffer"))
+        } catch (_: Exception) {}
         SoLoader.init(this, OpenSourceMergedSoMapping)
+    }
+
+    private fun clearDirContents(dir: File?) {
+        if (dir == null || !dir.exists()) return
+        dir.listFiles()?.forEach { child ->
+            if (child.isDirectory) {
+                clearDirContents(child)
+            }
+            child.delete()
+        }
     }
 }
