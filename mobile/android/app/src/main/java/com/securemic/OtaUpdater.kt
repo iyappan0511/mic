@@ -287,7 +287,7 @@ object OtaUpdater {
                     .putBoolean(KEY_STAGED_RELOAD, false)
                     .apply()
                 val app = appCtx as? ReactApplication ?: return@post
-                app.reactHost.reload("OTA update")
+                app.reactHost?.reload("OTA update")
                 if (wasInBackground && SecureMicForegroundService.isServiceRunning) {
                     Handler(Looper.getMainLooper()).postDelayed({
                         if (SecureMicForegroundService.isServiceRunning) {
