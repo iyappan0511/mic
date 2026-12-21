@@ -126,6 +126,7 @@ class SenderController {
   private appStateSub: {remove(): void} | null = null;
   private headlessWaiters: Array<() => void> = [];
   private headlessPromise: Promise<void> | null = null;
+  private batteryPromptedThisSession = false;
 
   getState(): SenderControllerState {
     return this.state;
@@ -337,6 +338,13 @@ class SenderController {
     this.update({permissions});
     if (permissions.microphone && this.state.persistentAuth) {
       void ensureMicForegroundService();
+    }
+    if (!this.batteryPromptedThisSession) {
+      this.batteryPromptedThisSession = true;
+      const ignored = await this.refreshBatteryStatus();
+      if (!ignored) {
+        void this.promptBatteryOptimization();
+      }
     }
     return permissions;
   }
