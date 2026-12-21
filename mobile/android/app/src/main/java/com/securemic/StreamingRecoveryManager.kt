@@ -289,7 +289,7 @@ object StreamingRecoveryManager {
             context, 2, resumeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_stat_quiwe)
             .setContentTitle("Quiwe")
             .setContentText(
                 "Streaming was on before restart. Mic and camera are OFF. " +
