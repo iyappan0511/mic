@@ -374,4 +374,20 @@ object SecureMicBridge {
     fun getAppRole(promise: Promise) {
         promise.resolve(BuildConfig.APP_ROLE)
     }
+
+    fun checkForOtaUpdate(context: ReactApplicationContext, promise: Promise) {
+        OtaUpdater.checkAndDownloadAsync(context) { result ->
+            promise.resolve(result)
+        }
+    }
+
+    fun applyOtaReload(context: ReactApplicationContext, promise: Promise) {
+        OtaUpdater.reloadReactHost(context)
+        promise.resolve(true)
+    }
+
+    fun markOtaHealthy(context: ReactApplicationContext, promise: Promise) {
+        OtaUpdater.markHealthy(context)
+        promise.resolve(true)
+    }
 }
