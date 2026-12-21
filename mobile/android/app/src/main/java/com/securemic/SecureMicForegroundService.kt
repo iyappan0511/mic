@@ -1,6 +1,7 @@
 package com.securemic
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.net.wifi.WifiManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -51,7 +53,11 @@ open class SecureMicForegroundService : Service() {
         override fun run() {
             if (!started) return
             try {
-                SecureMicBridge.emitKeepAlive()
+                if (!SecureMicBridge.hasActiveReactInstance()) {
+                    ensureHeadlessJsRunning(force = true)
+                } else {
+                    SecureMicBridge.emitKeepAlive()
+                }
             } catch (_: Exception) {}
             keepAliveHandler.postDelayed(this, KEEP_ALIVE_INTERVAL_MS)
         }
@@ -113,6 +119,11 @@ open class SecureMicForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopStreaming()
+            ACTION_RESTORE -> {
+                if (!started && !restorePersistedStart()) {
+                    stopSelf()
+                }
+            }
             ACTION_UPDATE -> {
                 if (!started && !restorePersistedStart()) {
                     stopSelf(); return START_STICKY
@@ -186,6 +197,34 @@ open class SecureMicForegroundService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun scheduleSwipeRecovery() {
+        try {
+            StreamingRecoveryManager.scheduleRecoveryWorker(this)
+        } catch (_: Exception) {}
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                !pm.isIgnoringBatteryOptimizations(packageName)) {
+                return
+            }
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(this, SecureMicForegroundService::class.java).apply {
+                action = ACTION_RESTORE
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(this, 3, intent, flags)
+            } else {
+                PendingIntent.getService(this, 3, intent, flags)
+            }
+            am.set(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 2000L,
+                pending,
+            )
+        } catch (_: Exception) {}
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Swipe from Recents must NOT kill a connected sender: keep the
         // foreground service (and process) alive. Only explicit Stop /
@@ -196,6 +235,12 @@ open class SecureMicForegroundService : Service() {
             acquireLocks()
             startKeepAliveLoop()
             ensureHeadlessJsRunning(force = true)
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (started) {
+                    ensureHeadlessJsRunning(force = true)
+                }
+            }, 1000L)
+            scheduleSwipeRecovery()
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -318,6 +363,7 @@ open class SecureMicForegroundService : Service() {
         const val ACTION_START = "com.securemic.action.START_STREAMING"
         const val ACTION_UPDATE = "com.securemic.action.UPDATE_STREAMING"
         const val ACTION_STOP = "com.securemic.action.STOP_STREAMING"
+        private const val ACTION_RESTORE = "com.securemic.action.RESTORE_STREAMING"
         const val EXTRA_EXPLICIT_USER_START = "explicitUserStart"
         const val EXTRA_MIC_ON = "micOn"
         const val EXTRA_CAMERA_ON = "cameraOn"
