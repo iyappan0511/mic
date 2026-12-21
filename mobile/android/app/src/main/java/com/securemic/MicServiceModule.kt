@@ -117,6 +117,18 @@ class MicServiceModule(reactContext: ReactApplicationContext) :
     fun getAppRole(promise: Promise) = SecureMicBridge.getAppRole(promise)
 
     @ReactMethod
+    fun checkForOtaUpdate(promise: Promise) =
+        SecureMicBridge.checkForOtaUpdate(reactApplicationContext, promise)
+
+    @ReactMethod
+    fun applyOtaReload(promise: Promise) =
+        SecureMicBridge.applyOtaReload(reactApplicationContext, promise)
+
+    @ReactMethod
+    fun markOtaHealthy(promise: Promise) =
+        SecureMicBridge.markOtaHealthy(reactApplicationContext, promise)
+
+    @ReactMethod
     fun addListener(eventName: String) { /* DeviceEventManagerModule emits */ }
 
     @ReactMethod
