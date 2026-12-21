@@ -112,6 +112,7 @@ class SenderController {
   private initPromise: Promise<void> | null = null;
   private attached = false;
   private connecting = false;
+  private connectingPromise: Promise<void> | null = null;
   private identityRefreshing = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryAttempt = 0;
@@ -523,7 +524,10 @@ class SenderController {
   }
 
   async ensurePersistentConnection(forceImmediate = false): Promise<void> {
-    if (!this.state.persistentAuth || this.connecting) return;
+    if (!this.state.persistentAuth) return;
+    if (this.connectingPromise) {
+      return this.connectingPromise;
+    }
     if (this.attached && this.signaling?.connected) {
       this.startWatchdog();
       void ensureMicForegroundService();
@@ -534,22 +538,26 @@ class SenderController {
     }
     this.connecting = true;
     this.startWatchdog();
-    try {
-      const {api, creds, settings} = await this.identityOnly();
-      this.retryAttempt = 0;
-      this.update({serverConnected: true, notice: null});
-      void saveSenderRecoveryConfig(creds.deviceId, SOCKET_URL);
-      void ensureMicForegroundService();
-      await this.attachSignaling(api, creds, settings, forceImmediate);
-      await this.refreshPaired(api);
-      await this.pollPending(api);
-      this.attemptAutoApprove();
-    } catch {
-      this.update({notice: 'Reconnecting… check internet.'});
-      this.scheduleRetry();
-    } finally {
-      this.connecting = false;
-    }
+    this.connectingPromise = (async () => {
+      try {
+        const {api, creds, settings} = await this.identityOnly();
+        this.retryAttempt = 0;
+        this.update({serverConnected: true, notice: null});
+        void saveSenderRecoveryConfig(creds.deviceId, SOCKET_URL);
+        void ensureMicForegroundService();
+        await this.attachSignaling(api, creds, settings, forceImmediate);
+        await this.refreshPaired(api);
+        await this.pollPending(api);
+        this.attemptAutoApprove();
+      } catch {
+        this.update({notice: 'Reconnecting… check internet.'});
+        this.scheduleRetry();
+      } finally {
+        this.connecting = false;
+        this.connectingPromise = null;
+      }
+    })();
+    return this.connectingPromise;
   }
 
   private attemptAutoApprove(): void {
