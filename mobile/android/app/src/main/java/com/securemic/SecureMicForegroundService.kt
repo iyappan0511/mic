@@ -224,7 +224,7 @@ open class SecureMicForegroundService : Service() {
         )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_quiwe)
-            .setContentTitle("Quiwe On")
+            .setContentTitle("Quiwe")
             .setContentIntent(openApp)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
