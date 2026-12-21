@@ -1,4 +1,4 @@
-import {Platform} from 'react-native';
+import {AppState, Platform} from 'react-native';
 import type {
   MediaStream,
   MediaStreamTrack,
@@ -51,6 +51,7 @@ import {
   stopConcurrentCameras,
 } from './cameraCapability';
 import {
+  ensureMicForegroundService,
   getCallState,
   getForegroundServiceState,
   onCallStateChanged,
@@ -59,7 +60,6 @@ import {
   onMicStopRequested,
   setSelfAudioActive,
   startCallMonitoring,
-  startMicForegroundService,
   stopCallMonitoring,
   stopMicForegroundService,
   updateMicForegroundService,
@@ -1198,11 +1198,7 @@ class SecureMicService {
         ? await requestNotificationPermission()
         : false;
       if (Platform.OS === 'android') {
-        const serviceStarted = await startMicForegroundService(
-          `${this.snapshot.audioEnabled ? 'Microphone' : ''}` +
-            `${this.snapshot.audioEnabled && wantVideo ? ' + ' : ''}` +
-            `${wantVideo ? 'Camera' : ''} live. Tap Stop to end.`,
-        );
+        const serviceStarted = await ensureMicForegroundService();
         if (!serviceStarted) {
           throw new Error(
             'Could not start the foreground service, so nothing was ' +
@@ -1221,22 +1217,47 @@ class SecureMicService {
       } else {
         await setSelfAudioActive(false);
       }
-      const stream: MediaStream =
-        captureAudio || wantVideo
-          ? await getUserMedia({
-              audio: captureAudio ? audioConstraints() : false,
-              video: wantVideo
-                ? videoConstraints(facing, this.snapshot.quality)
-                : false,
-            })
-          : (new (rtc().MediaStream)() as MediaStream);
+      let effectiveWantVideo = wantVideo;
+      let stream: MediaStream;
+      if (captureAudio && effectiveWantVideo) {
+        try {
+          const combined = await getUserMedia({
+            audio: audioConstraints(),
+            video: videoConstraints(facing, this.snapshot.quality),
+          });
+          if (asStream(combined).getVideoTracks().length === 0) {
+            asStream(combined).getTracks().forEach(t => asTrack(t).stop());
+            throw new Error('No video track');
+          }
+          stream = combined;
+        } catch {
+          effectiveWantVideo = false;
+          this.videoDesired = false;
+          this.clearVideoRecoveryTimers();
+          this.update({videoEnabled: false, cameraFacing: null});
+          stream = await getUserMedia({
+            audio: audioConstraints(),
+            video: false,
+          });
+        }
+      } else {
+        stream =
+          captureAudio || effectiveWantVideo
+            ? await getUserMedia({
+                audio: captureAudio ? audioConstraints() : false,
+                video: effectiveWantVideo
+                  ? videoConstraints(facing, this.snapshot.quality)
+                  : false,
+              })
+            : (new (rtc().MediaStream)() as MediaStream);
+      }
       if (generation !== this.generation) {
         void setSelfAudioActive(false);
         asStream(stream).getTracks().forEach(t => asTrack(t).stop());
         return;
       }
       asStream(stream).getTracks().forEach(t=>{asTrack(t).enabled=true;});
-      if (wantVideo && asStream(stream).getVideoTracks().length===0)
+      if (effectiveWantVideo && asStream(stream).getVideoTracks().length===0)
         throw new Error('Camera gave no video track. Check camera permission on sender.');
       if (captureAudio && asStream(stream).getAudioTracks().length===0)
         throw new Error('Microphone gave no audio track. Check mic permission on sender.');
@@ -1253,7 +1274,7 @@ class SecureMicService {
         pausedForCall: this.pausedForCall,
         muted: !captureAudio,
         syncState: this.pausedForCall ? 'paused_call' : this.effectiveSyncState('synced'),
-        cameraFacing: wantVideo ? facing : this.snapshot.cameraFacing,
+        cameraFacing: effectiveWantVideo ? facing : this.snapshot.cameraFacing,
         localStreamUrl: asStream(stream).getVideoTracks().length ? asStream(stream).toURL() : null,
         notice: this.pausedForCall
           ? 'Phone call active — stream paused and will auto-resume when call ends.'
@@ -1264,10 +1285,10 @@ class SecureMicService {
       });
       await updateMicForegroundService(
         `${captureAudio ? 'Microphone' : ''}` +
-          `${captureAudio && wantVideo ? ' + ' : ''}` +
-          `${wantVideo ? 'Camera' : ''} ${this.pausedForCall ? 'paused for call.' : 'live. Tap Stop to end.'}`,
+          `${captureAudio && effectiveWantVideo ? ' + ' : ''}` +
+          `${effectiveWantVideo ? 'Camera' : ''} ${this.pausedForCall ? 'paused for call.' : 'live. Tap Stop to end.'}`,
         captureAudio,
-        wantVideo,
+        effectiveWantVideo,
         Math.max(1, this.receivers.size),
       );
       this.update({streamState: 'live'});
@@ -1286,7 +1307,7 @@ class SecureMicService {
     } else {
       await updateMicForegroundService(
         'Connected in background · ready for Receiver',
-        false,
+        true,
         false,
         this.receivers.size,
       );
@@ -1345,7 +1366,7 @@ class SecureMicService {
     } else {
       await updateMicForegroundService(
         'Connected in background · ready for Receiver',
-        false,
+        true,
         false,
         this.receivers.size,
       );
@@ -1476,6 +1497,7 @@ class SecureMicService {
   }
 
   private async recoverLocalVideoIfNeeded(): Promise<void> {
+    if (AppState.currentState !== 'active') return;
     if (this.videoDesired && this.snapshot.videoEnabled && !this.hasHealthyLocalVideoTrack() && this.localStream) {
       const facing = this.snapshot.cameraFacing === 'front' ? 'front' : 'rear';
       const fresh = await this.ensureVideoTrack(facing, this.snapshot.quality).catch(() => null);
