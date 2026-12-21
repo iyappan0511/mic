@@ -17,6 +17,7 @@ import {SenderScreen} from './src/screens/SenderScreen';
 import {WelcomeScreen} from './src/screens/WelcomeScreen';
 import {APP_ROLE} from './src/config';
 import {getDiag, installGlobalErrorHandler, logAction, subscribeDiag} from './src/services/diag';
+import {markOtaBundleHealthy, startOtaAutoCheck} from './src/services/otaUpdater';
 installGlobalErrorHandler();
 
 /**
@@ -59,6 +60,10 @@ function AppInner(): React.JSX.Element {
   const {credentials, loading, setCredentials} = useCredentials();
   const [,force]=useState(0);
   useEffect(()=>subscribeDiag(()=>force(x=>x+1)),[]);
+  useEffect(() => {
+    markOtaBundleHealthy();
+    startOtaAutoCheck();
+  }, []);
 
   return (
     <SafeAreaView style={styles.root}>
