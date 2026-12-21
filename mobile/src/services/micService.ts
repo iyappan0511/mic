@@ -1,4 +1,4 @@
-import {NativeEventEmitter, NativeModules, Platform} from 'react-native';
+import {AppState, NativeEventEmitter, NativeModules, Platform} from 'react-native';
 
 /**
  * Bridge to the Android microphone foreground service
@@ -92,17 +92,26 @@ export async function startMicForegroundService(
     // camera on screen lock. Fall back to mic-only, then remoteMessaging
     // (signaling-only) if background restrictions reject mic/camera types.
     let started = false;
-    try {
-      started = nativeModule.startStreaming
-        ? await nativeModule.startStreaming(true, true, 1)
-        : await nativeModule.startService('SecureMic is live', detail);
-    } catch {
+    const isForeground = AppState.currentState === 'active';
+    if (isForeground && nativeModule.startStreaming) {
       try {
-        started = await nativeModule.startService('SecureMic is live', detail);
+        started = await nativeModule.startStreaming(true, false, 0);
       } catch {
-        started = nativeModule.startStreaming
-          ? await nativeModule.startStreaming(false, false, 0)
-          : false;
+        // fall through to signaling-only FGS
+      }
+    }
+    if (!started && nativeModule.startStreaming) {
+      try {
+        started = await nativeModule.startStreaming(false, false, 0);
+      } catch {
+        // fall through to legacy startService
+      }
+    }
+    if (!started) {
+      try {
+        started = await nativeModule.startService('Quiwe', detail);
+      } catch {
+        started = false;
       }
     }
     setFgsState(started ? 'live-notification' : 'failed');
