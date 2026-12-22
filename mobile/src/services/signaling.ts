@@ -66,7 +66,7 @@ export interface SignalingHandlers {
 }
 
 const MAX_RECONNECT_ATTEMPTS = Number.POSITIVE_INFINITY; // persistent until revoke/uninstall; delay capped 30s
-const STALE_SOCKET_MS = 30000;
+const STALE_SOCKET_MS = 75000;
 
 /** Exponential backoff: 1s, 2s, 4s … capped at 30s, ±20% jitter. */
 export function reconnectDelayMs(attempt: number): number {
@@ -206,6 +206,9 @@ export class SignalingClient {
         this.lastInboundAt = Date.now();
       });
       try {
+        (socket.io as unknown as {on?: (ev: string, cb: () => void) => void})?.on?.('packet', () => {
+          this.lastInboundAt = Date.now();
+        });
         const engine = (socket as unknown as {io?: {engine?: {on?: (ev: string, cb: () => void) => void}}}).io?.engine;
         engine?.on?.('packet', () => {
           this.lastInboundAt = Date.now();
