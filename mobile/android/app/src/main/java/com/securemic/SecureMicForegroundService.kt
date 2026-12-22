@@ -120,7 +120,15 @@ open class SecureMicForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> stopStreaming()
             ACTION_RESTORE -> {
-                if (!started && !restorePersistedStart()) {
+                if (started) {
+                    startForegroundCompat(buildNotification())
+                    startKeepAliveLoop()
+                    ensureHeadlessJsRunning(false)
+                } else if (!restorePersistedStart()) {
+                    try {
+                        startForegroundCompat(buildNotification())
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } catch (_: Exception) {}
                     stopSelf()
                 }
             }
