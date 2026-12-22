@@ -45,6 +45,9 @@ import org.json.JSONObject
 object StreamingRecoveryManager {
 
     const val ACTION_RESUME = "com.securemic.action.RESUME_STREAMING"
+    
+const val KEY_PERIODIC = "periodic"
+
     private const val PREFS = "securemic_recovery"
     private const val DP_PREFS = "securemic_recovery_directboot"
     private const val KEY_CIPHERTEXT = "config_ciphertext"
