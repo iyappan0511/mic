@@ -5,7 +5,6 @@ import type {
   ControlPayload,
   ControlResultPayload,
   DevicePresencePayload,
-  DeviceTelemetryPayload,
   IcePayload,
   PairingApprovedPayload,
   PairingRequestPayload,
@@ -18,7 +17,6 @@ import type {
   SessionDecisionPayload,
   SessionEndedPayload,
   SessionRequestPayload,
-  SyncAckPayload,
 } from '../types';
 
 /**
@@ -38,8 +36,6 @@ import type {
 export interface SignalingHandlers {
   onDeviceOnline?: (payload: DevicePresencePayload) => void;
   onDeviceOffline?: (payload: DevicePresencePayload) => void;
-  onDeviceTelemetry?: (payload: DeviceTelemetryPayload) => void;
-  onSyncAck?: (payload: SyncAckPayload) => void;
   onPairingRequest?: (payload: PairingRequestPayload) => void;
   onPairingApproved?: (payload: PairingApprovedPayload) => void;
   onPairingDenied?: (payload: PairingApprovedPayload) => void;
@@ -66,7 +62,6 @@ export interface SignalingHandlers {
 }
 
 const MAX_RECONNECT_ATTEMPTS = Number.POSITIVE_INFINITY; // persistent until revoke/uninstall; delay capped 30s
-const STALE_SOCKET_MS = 75000;
 
 /** Exponential backoff: 1s, 2s, 4s … capped at 30s, ±20% jitter. */
 export function reconnectDelayMs(attempt: number): number {
@@ -91,11 +86,9 @@ export class SignalingClient {
   private params: {token: string; deviceId: string; role: Role; accountRole?: AccountRole} | null = null;
   private autoReconnect = true;
   private intentionalClose = false;
-  private connecting = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private lastInboundAt = 0;
   private telemetryProvider: (() => Record<string, unknown>) | null = null;
 
   setHandlers(handlers: SignalingHandlers): void {
@@ -104,6 +97,15 @@ export class SignalingClient {
 
   setTelemetryProvider(provider: (() => Record<string, unknown>) | null): void {
     this.telemetryProvider = provider;
+  }
+
+  sendHeartbeat(): void {
+    if (this.socket?.connected) {
+      try {
+        const extra = this.telemetryProvider ? this.telemetryProvider() : {};
+        this.socket.emit('presence_heartbeat', extra);
+      } catch {}
+    }
   }
 
   setAutoReconnect(enabled: boolean): void {
@@ -130,27 +132,15 @@ export class SignalingClient {
    * event to schedule from. No-op when connected, already retrying,
    * never configured, or intentionally disconnected (Revoke/Stop).
    */
-  ensureConnected(forceImmediate = false): void {
-    if (
-      this.socket?.connected &&
-      this.lastInboundAt > 0 &&
-      Date.now() - this.lastInboundAt > STALE_SOCKET_MS
-    ) {
-      this.socket.removeAllListeners();
-      this.socket.disconnect();
-      this.socket = null;
-    }
-    if (this.intentionalClose || !this.params || this.socket?.connected || this.connecting) {
+  ensureConnected(_forceImmediate = false): void {
+    if (this.intentionalClose || !this.params || this.socket?.connected) {
       return;
     }
     this.autoReconnect = true;
-    // Network-return / foreground fast path: bypass pending backoff.
-    // Periodic watchdogs leave an active backoff timer intact so they
-    // don't abort an in-flight connection attempt every few seconds.
+    // Network-return fast path: a pending long backoff must not delay
+    // coming back online once internet returns. Retry immediately;
+    // failure re-enters backoff via connect_error.
     if (this.reconnectTimer) {
-      if (!forceImmediate) {
-        return;
-      }
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
       this.reconnectAttempt = 0;
@@ -160,15 +150,6 @@ export class SignalingClient {
       return;
     }
     this.scheduleReconnect();
-  }
-
-  sendHeartbeat(): void {
-    if (this.socket?.connected) {
-      try {
-        const extra = this.telemetryProvider ? this.telemetryProvider() : {};
-        this.socket.emit('presence_heartbeat', extra);
-      } catch {}
-    }
   }
 
   connect(params: {
@@ -191,7 +172,6 @@ export class SignalingClient {
     if (!params) {
       return Promise.reject(new Error('Signaling not configured.'));
     }
-    this.connecting = true;
     return new Promise((resolve, reject) => {
       const socket = io(SOCKET_URL, {
         transports: ['websocket'],
@@ -202,27 +182,9 @@ export class SignalingClient {
       this.socket = socket;
       let settled = false;
 
-      socket.onAny?.(() => {
-        this.lastInboundAt = Date.now();
-      });
-      try {
-        (socket.io as unknown as {on?: (ev: string, cb: () => void) => void})?.on?.('packet', () => {
-          this.lastInboundAt = Date.now();
-        });
-        const engine = (socket as unknown as {io?: {engine?: {on?: (ev: string, cb: () => void) => void}}}).io?.engine;
-        engine?.on?.('packet', () => {
-          this.lastInboundAt = Date.now();
-        });
-      } catch {
-        // ignore
-      }
-
       socket.on('connect', () => {
-        this.lastInboundAt = Date.now();
-        this.connecting = false;
         this.reconnectAttempt = 0;
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-        this.sendHeartbeat();
         this.heartbeatTimer = setInterval(() => {
           this.sendHeartbeat();
         }, 10000);
@@ -233,11 +195,6 @@ export class SignalingClient {
         }
       });
       socket.on('connect_error', (error: Error) => {
-        this.connecting = false;
-        if (this.heartbeatTimer) {
-          clearInterval(this.heartbeatTimer);
-          this.heartbeatTimer = null;
-        }
         this.handlers.onConnectError?.(error);
         if (!settled) {
           settled = true;
@@ -250,11 +207,6 @@ export class SignalingClient {
         this.scheduleReconnect();
       });
       socket.on('disconnect', (reason: string) => {
-        this.connecting = false;
-        if (this.heartbeatTimer) {
-          clearInterval(this.heartbeatTimer);
-          this.heartbeatTimer = null;
-        }
         if (this.intentionalClose) {
           return;
         }
@@ -267,12 +219,6 @@ export class SignalingClient {
       );
       socket.on('device_offline', (p: DevicePresencePayload) =>
         this.handlers.onDeviceOffline?.(p),
-      );
-      socket.on('device_telemetry', (p: DeviceTelemetryPayload) =>
-        this.handlers.onDeviceTelemetry?.(p),
-      );
-      socket.on('sync_ack', (p: SyncAckPayload) =>
-        this.handlers.onSyncAck?.(p),
       );
       socket.on('pairing_request', (p: PairingRequestPayload) =>
         this.handlers.onPairingRequest?.(p),
@@ -445,7 +391,6 @@ export class SignalingClient {
 
   disconnect(): void {
     this.intentionalClose = true;
-    this.connecting = false;
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
