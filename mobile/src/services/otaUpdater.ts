@@ -18,6 +18,7 @@ let inFlight = false;
 let lastCheckedAt = 0;
 let started = false;
 let pendingReloadUnsub: (() => void) | null = null;
+let appStateReloadSub: {remove?: () => void} | null = null;
 
 export function markOtaBundleHealthy(): void {
   if (Platform.OS !== 'android' || !nativeModule?.markOtaHealthy) return;
@@ -33,24 +34,45 @@ function isLiveStreamingNow(): boolean {
   );
 }
 
+function canReloadNow(): boolean {
+  return AppState.currentState === 'active' && !isLiveStreamingNow();
+}
+
+function clearPendingReloadListeners(): void {
+  pendingReloadUnsub?.();
+  pendingReloadUnsub = null;
+  appStateReloadSub?.remove?.();
+  appStateReloadSub = null;
+}
+
+function tryPendingReload(): void {
+  if (!canReloadNow()) return;
+  clearPendingReloadListeners();
+  void nativeModule?.applyOtaReload?.().catch(() => undefined);
+}
+
 async function applyReloadWhenSafe(): Promise<void> {
   if (Platform.OS !== 'android' || !nativeModule?.applyOtaReload) return;
-  if (!isLiveStreamingNow()) {
+  if (canReloadNow()) {
+    clearPendingReloadListeners();
     await nativeModule.applyOtaReload().catch(() => undefined);
     return;
   }
-  if (pendingReloadUnsub) return;
-  pendingReloadUnsub = secureMic.subscribe(snap => {
-    const stillLive =
-      snap.status === 'live' ||
-      snap.status === 'listening' ||
-      snap.connectionState === 'LIVE';
-    if (!stillLive) {
-      pendingReloadUnsub?.();
-      pendingReloadUnsub = null;
-      void nativeModule?.applyOtaReload?.().catch(() => undefined);
+  if (!pendingReloadUnsub) {
+    pendingReloadUnsub = secureMic.subscribe(() => {
+      tryPendingReload();
+    });
+  }
+  if (!appStateReloadSub) {
+    try {
+      appStateReloadSub =
+        AppState?.addEventListener?.('change', () => {
+          tryPendingReload();
+        }) ?? null;
+    } catch {
+      // ignore
     }
-  });
+  }
 }
 
 export async function checkAndApplyOtaUpdate(force = false): Promise<void> {
