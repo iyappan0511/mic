@@ -13,12 +13,9 @@ import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
-import androidx.work.Data
-import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
@@ -59,8 +56,6 @@ object StreamingRecoveryManager {
     private const val CHANNEL_ID = "securemic_recovery"
     private const val NOTIFICATION_ID = 1002
     private const val WORK_NAME = "securemic-recovery"
-    private const val PERIODIC_WORK_NAME = "securemic-periodic-keepalive"
-    const val KEY_PERIODIC = "isPeriodic"
 
     data class RecoveryConfig(
         val pairedDeviceId: String,
@@ -94,9 +89,6 @@ object StreamingRecoveryManager {
             .putBoolean(DP_KEY_PAIRED, config.pairedDeviceId.isNotEmpty())
             .putBoolean(DP_KEY_WAS_STREAMING, config.wasStreaming)
             .apply()
-        if (config.pairedDeviceId.isNotEmpty() && config.wasStreaming) {
-            schedulePeriodicKeepAlive(context)
-        }
     }
 
     /** Null before first unlock, when unpaired, or if decryption fails. */
@@ -137,7 +129,6 @@ object StreamingRecoveryManager {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
         deviceProtectedPrefs(context).edit().clear().apply()
         WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
-        WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_WORK_NAME)
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -205,23 +196,8 @@ object StreamingRecoveryManager {
         SecureMicBridge.emitResumeRequested()
     }
 
-    /** Worker entry point: revives signaling FGS + Headless JS if OEM killed it. */
-    fun runDeferredRecovery(context: Context, isPeriodic: Boolean = false): Boolean {
-        if (!isPaired(context)) return true
-        if (!SecureMicForegroundService.isServiceRunning) {
-            try {
-                // Start signaling-only FGS (remoteMessaging) which launches Headless JS.
-                SecureMicForegroundService.start(
-                    context, micOn = false, cameraOn = false, receiverCount = 0)
-            } catch (_: Exception) {
-                // Background start restricted on this OEM; falls through to resume prompt.
-            }
-        } else {
-            SecureMicBridge.emitKeepAlive()
-        }
-        if (isPeriodic) {
-            return true
-        }
+    /** Worker entry point: same guarantees as [onBoot], after unlock+network. */
+    fun runDeferredRecovery(context: Context, @Suppress("UNUSED_PARAMETER") isPeriodic: Boolean = false): Boolean {
         if (!isUserUnlocked(context)) return false // retry later
         val config = loadConfig(context) ?: return true // nothing to recover
         if (!config.wasStreaming || config.pairedDeviceId.isEmpty()) return true
@@ -237,25 +213,11 @@ object StreamingRecoveryManager {
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build())
-            .setInputData(Data.Builder().putBoolean(KEY_PERIODIC, false).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .addTag(WORK_NAME)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
             WORK_NAME, ExistingWorkPolicy.KEEP, request)
-    }
-
-    fun schedulePeriodicKeepAlive(context: Context) {
-        val request = PeriodicWorkRequestBuilder<RecoveryWorker>(15, TimeUnit.MINUTES)
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build())
-            .setInputData(Data.Builder().putBoolean(KEY_PERIODIC, true).build())
-            .addTag(PERIODIC_WORK_NAME)
-            .build()
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            PERIODIC_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
     }
 
     fun markPendingResume(context: Context) {
