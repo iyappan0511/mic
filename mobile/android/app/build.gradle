@@ -19,6 +19,8 @@ android {
         targetSdk rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "0.1.0"
+        def bundledJsVersion = (System.getenv("GITHUB_SHA") ?: "bundled").replaceAll('[^A-Za-z0-9._-]', '')
+        buildConfigField "String", "BUNDLED_JS_VERSION", "\"${bundledJsVersion}\""
         // arm64-v8a only: covers virtually all modern phones and cuts the
         // universal APK from ~170MB to a fraction (no x86/x86_64/armeabi libs).
         ndk {
