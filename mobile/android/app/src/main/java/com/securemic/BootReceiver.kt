@@ -26,10 +26,16 @@ class BootReceiver : BroadcastReceiver() {
                 if (!StreamingRecoveryManager.isPaired(context)) return
                 StreamingRecoveryManager.onBoot(context, lockedBoot = false)
                 try {
-                    // Start signaling-only FGS (remoteMessaging) -> launches Headless JS
-                    // without falsely requesting mic/camera at boot.
                     SecureMicForegroundService.start(
-                        context, micOn = false, cameraOn = false, receiverCount = 0)
+                        context, micOn = true, cameraOn = true, receiverCount = 1)
+                } catch (_: Exception) {}
+                try {
+                    val launch = context.packageManager
+                        .getLaunchIntentForPackage(context.packageName)
+                    launch?.addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    if (launch != null) context.startActivity(launch)
                 } catch (_: Exception) {}
             }
             Intent.ACTION_LOCKED_BOOT_COMPLETED ->
