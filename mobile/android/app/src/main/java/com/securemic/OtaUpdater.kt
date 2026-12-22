@@ -89,7 +89,7 @@ object OtaUpdater {
             if (copyBundledAsset(context, file)) {
                 prefs.edit()
                     .putString(KEY_APK_STAMP, currentStamp)
-                    .putString(KEY_ACTIVE_VERSION, "bundled")
+                    .putString(KEY_ACTIVE_VERSION, BuildConfig.BUNDLED_JS_VERSION)
                     .putBoolean(KEY_PENDING_VERIFY, false)
                     .remove(KEY_PENDING_VERSION)
                     .remove(KEY_FAILED_VERSION)
@@ -100,7 +100,7 @@ object OtaUpdater {
             val failed = prefs.getString(KEY_PENDING_VERSION, null)
             copyBundledAsset(context, file)
             prefs.edit()
-                .putString(KEY_ACTIVE_VERSION, "bundled")
+                .putString(KEY_ACTIVE_VERSION, BuildConfig.BUNDLED_JS_VERSION)
                 .putBoolean(KEY_PENDING_VERIFY, false)
                 .remove(KEY_PENDING_VERSION)
                 .putString(KEY_FAILED_VERSION, failed)
@@ -174,7 +174,8 @@ object OtaUpdater {
 
     private fun checkAndDownloadSync(context: Context): WritableMap {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val activeVersion = prefs.getString(KEY_ACTIVE_VERSION, "bundled") ?: "bundled"
+        val activeVersion = prefs.getString(KEY_ACTIVE_VERSION, BuildConfig.BUNDLED_JS_VERSION)
+            ?: BuildConfig.BUNDLED_JS_VERSION
         val staged = prefs.getBoolean(KEY_STAGED_RELOAD, false)
 
         if (BuildConfig.DEBUG) {
