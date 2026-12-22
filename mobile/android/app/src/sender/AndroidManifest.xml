@@ -11,7 +11,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
@@ -33,12 +32,7 @@
         <service
             android:name=".SecureMicForegroundService"
             android:exported="false"
-            android:foregroundServiceType="remoteMessaging|microphone|camera"
-            android:stopWithTask="false" />
-
-        <service
-            android:name=".SecureMicHeadlessService"
-            android:exported="false"
+            android:foregroundServiceType="microphone|camera"
             android:stopWithTask="false" />
 
         <!-- Boot recovery for a persistently paired sender only
