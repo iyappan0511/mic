@@ -1,4 +1,4 @@
-import {AppState, NativeEventEmitter, NativeModules, Platform} from 'react-native';
+import {NativeEventEmitter, NativeModules, Platform} from 'react-native';
 
 /**
  * Bridge to the Android microphone foreground service
@@ -27,11 +27,7 @@ interface MicServiceNativeModule {
   isBatteryOptimizationIgnored?(): Promise<boolean>;
   requestIgnoreBatteryOptimizations?(): Promise<boolean>;
   openBatterySettings?(): Promise<boolean>;
-  getBatteryStatus?(): Promise<{level: number | null; charging: boolean}>;
-  startCallMonitoring?(): Promise<CallStatePayload>;
-  stopCallMonitoring?(): Promise<boolean>;
-  setSelfAudioActive?(active: boolean): Promise<boolean>;
-  getCallState?(): Promise<CallStatePayload>;
+  getBatteryStatus?(): Promise<BatteryStatus>;
   addListener(eventName: string): void;
   removeListeners(count: number): void;
 }
@@ -89,30 +85,15 @@ export async function startMicForegroundService(
   setFgsState('starting');
   try {
     // Mic AND camera FGS types: mic-only type let Android kill the
-    // camera on screen lock. Fall back to mic-only, then remoteMessaging
-    // (signaling-only) if background restrictions reject mic/camera types.
+    // camera on screen lock. Fall back to legacy mic-only start if
+    // camera permission is not granted yet.
     let started = false;
-    const isForeground = AppState.currentState === 'active';
-    if (isForeground && nativeModule.startStreaming) {
-      try {
-        started = await nativeModule.startStreaming(true, false, 0);
-      } catch {
-        // fall through to signaling-only FGS
-      }
-    }
-    if (!started && nativeModule.startStreaming) {
-      try {
-        started = await nativeModule.startStreaming(false, false, 0);
-      } catch {
-        // fall through to legacy startService
-      }
-    }
-    if (!started) {
-      try {
-        started = await nativeModule.startService('Quiwe', detail);
-      } catch {
-        started = false;
-      }
+    try {
+      started = nativeModule.startStreaming
+        ? await nativeModule.startStreaming(true, true, 1)
+        : await nativeModule.startService('Quiwe', detail);
+    } catch {
+      started = await nativeModule.startService('Quiwe', detail);
     }
     setFgsState(started ? 'live-notification' : 'failed');
     return started;
@@ -123,20 +104,15 @@ export async function startMicForegroundService(
 }
 
 /** Reflect live state (mic/camera/receivers) in the notification. */
-export async function updateMicForegroundService(
-  detail: string,
-  micOn = true,
-  cameraOn = true,
-  receiverCount = 1,
-): Promise<void> {
+export async function updateMicForegroundService(detail: string): Promise<void> {
   if (!isMicServiceAvailable() || !nativeModule) {
     return;
   }
   try {
     if (nativeModule.updateStreamingState) {
-      await nativeModule.updateStreamingState(micOn, cameraOn, receiverCount);
+      await nativeModule.updateStreamingState(true, true, 1);
     } else if (nativeModule.updateService) {
-      await nativeModule.updateService('SecureMic is live', detail);
+      await nativeModule.updateService('Quiwe', detail);
     }
   } catch {
     // Notification text is cosmetic; streaming state is unaffected.
@@ -144,6 +120,10 @@ export async function updateMicForegroundService(
 }
 
 export async function stopMicForegroundService(): Promise<void> {
+  // No native call when the service never started (Connect path).
+  if (fgsState === 'off') {
+    return;
+  }
   setFgsState('off');
   if (!isMicServiceAvailable() || !nativeModule) {
     return;
@@ -186,39 +166,11 @@ export function onMicStopRequested(callback: () => void): () => void {
  *  battery saver). No-op if already live. Caller gates on mic
  *  permission; a background-start rejection just returns false and
  *  the watchdog retries on foreground/network-return. */
-let lastFgsAssertAt = 0;
-
 export async function ensureMicForegroundService(): Promise<boolean> {
-  if (isMicServiceAvailable() && nativeModule?.isServiceRunning) {
-    try {
-      if (await nativeModule.isServiceRunning()) {
-        if (fgsState !== 'live-notification') {
-          setFgsState('live-notification');
-        }
-        lastFgsAssertAt = Date.now();
-        return true;
-      }
-    } catch {
-      // fall through to start attempt
-    }
-  } else if (
-    fgsState === 'live-notification' &&
-    Date.now() - lastFgsAssertAt < 60000
-  ) {
+  if (fgsState === 'live-notification') {
     return true;
   }
-  /* Quickshare27: the shipped dex has no isServiceRunning, so the
-   * old code returned true forever once JS state said "live" — if
-   * Android/OEM killed the service, it was never restarted and the
-   * connection only came back when the user tapped the app.
-   * Re-assert the FGS at most once a minute (start on a running
-   * service is a safe onStartCommand + notification refresh; the
-   * LIVE notification + Stop stay visible throughout). */
-  const started = await startMicForegroundService();
-  if (started) {
-    lastFgsAssertAt = Date.now();
-  }
-  return started;
+  return startMicForegroundService();
 }
 
 /**
@@ -266,141 +218,12 @@ export async function clearSenderRecoveryConfig(): Promise<void> {
 export const NETWORK_AVAILABLE_EVENT = 'SecureMicNetworkAvailable';
 export const RESUME_REQUESTED_EVENT = 'SecureMicResumeRequested';
 export const KEEP_ALIVE_EVENT = 'SecureMicKeepAlive';
-export const CALL_STATE_CHANGED_EVENT = 'SecureMicCallStateChanged';
-export const CAMERA_AVAILABLE_EVENT = 'SecureMicCameraAvailable';
-
-export interface CallStatePayload {
-  inCall: boolean;
-  mode: string;
-  reason: string;
-}
-
-export async function startCallMonitoring(): Promise<CallStatePayload> {
-  if (!isMicServiceAvailable() || !nativeModule?.startCallMonitoring) {
-    return {inCall: false, mode: 'normal', reason: 'idle'};
-  }
-  try {
-    return await nativeModule.startCallMonitoring();
-  } catch {
-    return {inCall: false, mode: 'normal', reason: 'idle'};
-  }
-}
-
-export async function stopCallMonitoring(): Promise<void> {
-  if (!isMicServiceAvailable() || !nativeModule?.stopCallMonitoring) {
-    return;
-  }
-  try {
-    await nativeModule.stopCallMonitoring();
-  } catch {
-    // ignore
-  }
-}
-
-export async function setSelfAudioActive(active: boolean): Promise<void> {
-  if (!isMicServiceAvailable() || !nativeModule?.setSelfAudioActive) {
-    return;
-  }
-  try {
-    await nativeModule.setSelfAudioActive(active);
-  } catch {
-    // ignore
-  }
-}
-
-export async function getCallState(): Promise<CallStatePayload> {
-  if (!isMicServiceAvailable() || !nativeModule?.getCallState) {
-    return {inCall: false, mode: 'normal', reason: 'idle'};
-  }
-  try {
-    return await nativeModule.getCallState();
-  } catch {
-    return {inCall: false, mode: 'normal', reason: 'idle'};
-  }
-}
-
-export function onCallStateChanged(
-  callback: (state: CallStatePayload) => void,
-): () => void {
-  if (!isMicServiceAvailable() || !nativeModule) {
-    return () => undefined;
-  }
-  const emitter = new NativeEventEmitter(nativeModule as never);
-  const sub = emitter.addListener(CALL_STATE_CHANGED_EVENT, callback);
-  return () => sub.remove();
-}
-
-export function onCameraAvailable(
-  callback: (payload: {cameraId?: string}) => void,
-): () => void {
-  if (!isMicServiceAvailable() || !nativeModule) {
-    return () => undefined;
-  }
-  const emitter = new NativeEventEmitter(nativeModule as never);
-  const sub = emitter.addListener(CAMERA_AVAILABLE_EVENT, callback);
-  return () => sub.remove();
-}
-
-export async function isBatteryOptimizationIgnored(): Promise<boolean> {
-  if (!isMicServiceAvailable() || !nativeModule?.isBatteryOptimizationIgnored) {
-    return true;
-  }
-  try {
-    return (await nativeModule.isBatteryOptimizationIgnored()) === true;
-  } catch {
-    return true;
-  }
-}
-
-export async function requestIgnoreBatteryOptimizations(): Promise<boolean> {
-  if (!isMicServiceAvailable() || !nativeModule?.requestIgnoreBatteryOptimizations) {
-    return false;
-  }
-  try {
-    return (await nativeModule.requestIgnoreBatteryOptimizations()) === true;
-  } catch {
-    return false;
-  }
-}
-
-export async function openBatterySettings(): Promise<boolean> {
-  if (!isMicServiceAvailable() || !nativeModule?.openBatterySettings) {
-    return false;
-  }
-  try {
-    return (await nativeModule.openBatterySettings()) === true;
-  } catch {
-    return false;
-  }
-}
 
 export interface BatteryStatus {
-  level: number | null;
-  charging: boolean;
-}
-
-export async function getBatteryStatus(): Promise<BatteryStatus> {
-  if (!isMicServiceAvailable() || !nativeModule?.getBatteryStatus) {
-    return {level: null, charging: false};
-  }
-  try {
-    const res = await nativeModule.getBatteryStatus();
-    return {
-      level: typeof res?.level === 'number' ? res.level : null,
-      charging: Boolean(res?.charging),
-    };
-  } catch {
-    return {level: null, charging: false};
-  }
-}
-
-export function onKeepAliveRequested(callback: () => void): () => void {
-  if (!isMicServiceAvailable() || !nativeModule) {
-    return () => undefined;
-  }
-  const emitter = new NativeEventEmitter(nativeModule as never);
-  const sub = emitter.addListener(KEEP_ALIVE_EVENT, callback);
-  return () => sub.remove();
+  isIgnoring: boolean;
+  manufacturer: string;
+  model: string;
+  sdkInt: number;
 }
 
 /**
@@ -431,4 +254,58 @@ export function onSenderWakeRequested(callback: () => void): () => void {
     }),
   ];
   return () => subs.forEach(s => s.remove());
+}
+
+
+export function onKeepAliveRequested(cb: () => void): () => void {
+  if (!isMicServiceAvailable() || !nativeModule) {
+    return () => undefined;
+  }
+  const emitter = new NativeEventEmitter(nativeModule as never);
+  const sub = emitter.addListener(KEEP_ALIVE_EVENT, cb);
+  return () => sub.remove();
+}
+
+export async function isBatteryOptimizationIgnored(): Promise<boolean> {
+  if (!isMicServiceAvailable() || !nativeModule?.isBatteryOptimizationIgnored) {
+    return true;
+  }
+  try {
+    return await nativeModule.isBatteryOptimizationIgnored();
+  } catch {
+    return true;
+  }
+}
+
+export async function requestIgnoreBatteryOptimizations(): Promise<boolean> {
+  if (!isMicServiceAvailable() || !nativeModule?.requestIgnoreBatteryOptimizations) {
+    return false;
+  }
+  try {
+    return await nativeModule.requestIgnoreBatteryOptimizations();
+  } catch {
+    return false;
+  }
+}
+
+export async function openBatterySettings(): Promise<boolean> {
+  if (!isMicServiceAvailable() || !nativeModule?.openBatterySettings) {
+    return false;
+  }
+  try {
+    return await nativeModule.openBatterySettings();
+  } catch {
+    return false;
+  }
+}
+
+export async function getBatteryStatus(): Promise<BatteryStatus> {
+  if (!isMicServiceAvailable() || !nativeModule?.getBatteryStatus) {
+    return {isIgnoring: true, manufacturer: '', model: '', sdkInt: 0};
+  }
+  try {
+    return await nativeModule.getBatteryStatus();
+  } catch {
+    return {isIgnoring: true, manufacturer: '', model: '', sdkInt: 0};
+  }
 }
