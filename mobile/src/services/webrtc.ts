@@ -42,6 +42,7 @@ import {
   stopConcurrentCameras,
 } from './cameraCapability';
 import {
+  ensureMicForegroundService,
   getForegroundServiceState,
   onForegroundServiceState,
   onMicStopRequested,
@@ -230,23 +231,56 @@ const asStream = (s: MediaStream): StreamExt => s as unknown as StreamExt;
 const asPeer = (p: RTCPeerConnection): PeerExt => p as unknown as PeerExt;
 const asTrack = (t: MediaStreamTrack): TrackExt => t as unknown as TrackExt;
 
+function errMsg(err: unknown, fallback = 'Command failed.'): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err.trim()) return err;
+  if (err && typeof err === 'object' && 'message' in err) {
+    const m = (err as {message?: unknown}).message;
+    if (typeof m === 'string' && m.trim()) return m;
+  }
+  return fallback;
+}
+
 async function getUserMedia(constraints: Record<string, unknown>): Promise<MediaStream> {
   const md = rtc().mediaDevices as unknown as {
     getUserMedia(c: Record<string, unknown>): Promise<MediaStream>;
   };
-  try {
-    const stream = await md.getUserMedia(constraints);
-    asStream(stream).getTracks().forEach(t=>{asTrack(t).enabled=true;});
-    return stream;
-  } catch (e) {
-    // Some phones reject ideal size/fps/facing combos -> retry plain.
-    const c = constraints as {audio?:unknown; video?:unknown};
-    const simple: Record<string,unknown> = {audio: c.audio ? true : false,
-      video: c.video ? {facingMode: (c.video as {facingMode?:string}).facingMode ?? 'environment'} : false};
-    const stream = await md.getUserMedia(simple);
-    asStream(stream).getTracks().forEach(t=>{asTrack(t).enabled=true;});
-    return stream;
+  const c = constraints as {audio?: unknown; video?: unknown};
+  const hasAudio = Boolean(c.audio);
+  const hasVideo = Boolean(c.video);
+  const rawFacing =
+    c.video && typeof c.video === 'object'
+      ? (c.video as {facingMode?: unknown}).facingMode
+      : undefined;
+  const facingStr =
+    typeof rawFacing === 'string'
+      ? rawFacing
+      : rawFacing && typeof rawFacing === 'object' && 'ideal' in rawFacing
+        ? String((rawFacing as {ideal?: unknown}).ideal ?? 'environment')
+        : 'environment';
+  const attempts: Record<string, unknown>[] = [constraints];
+  if (hasVideo || hasAudio) {
+    attempts.push({
+      audio: hasAudio,
+      video: hasVideo ? {facingMode: facingStr} : false,
+    });
+    if (hasVideo) {
+      attempts.push({audio: hasAudio, video: true});
+    }
   }
+  let lastError: unknown;
+  for (const candidate of attempts) {
+    try {
+      const stream = await md.getUserMedia(candidate);
+      asStream(stream).getTracks().forEach(t => {
+        asTrack(t).enabled = true;
+      });
+      return stream;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw new Error(errMsg(lastError, 'Could not open microphone/camera.'));
 }
 function diagOf(stream: MediaStream|null): string {
   if(!stream) return 'tracks: none';
@@ -386,6 +420,8 @@ class SecureMicService {
   private mutedRecoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private cameraSwitchQueue: Promise<unknown> = Promise.resolve();
+  private pendingOfferDevices = new Set<string>();
+  private startingSessionPromise: Promise<void> | null = null;
 
 
   private startStats(): void {
@@ -451,7 +487,37 @@ class SecureMicService {
     this.api = api;
     this.credentials = credentials;
   }
-  recoverMediaIfNeeded(): void {}
+  async recoverMediaIfNeeded(): Promise<void> {
+    if (this.snapshot.role !== 'sender') {
+      return;
+    }
+    if (this.persistentAuth || this.sessionActive) {
+      await ensureMicForegroundService(true).catch(() => false);
+    }
+    if (!this.sessionActive || !this.localStream) {
+      return;
+    }
+    if (!this.videoStartedByRemote && !this.snapshot.videoEnabled) {
+      return;
+    }
+    const existing = asStream(this.localStream).getVideoTracks()[0];
+    if (
+      existing &&
+      !asTrack(existing).muted &&
+      asTrack(existing).readyState !== 'ended'
+    ) {
+      return;
+    }
+    try {
+      const facing = this.snapshot.cameraFacing === 'rear' ? 'rear' : 'front';
+      const track = await this.ensureVideoTrack(facing, this.snapshot.quality);
+      if (track) {
+        asTrack(track).enabled = true;
+      }
+    } catch {
+      // Preserve live audio even if camera re-acquire fails.
+    }
+  }
   setDataSaver(on: boolean): void { setDataSaver(on); }
 
   constructor() {
@@ -934,7 +1000,11 @@ class SecureMicService {
     });
     if (this.sessionActive) {
       await this.setSenderAudioEnabled(permissions.audio);
-      await this.setSenderVideoEnabled(permissions.video);
+      try {
+        await this.setSenderVideoEnabled(permissions.video);
+      } catch {
+        // Keep approved audio live if camera cannot start right now.
+      }
       if (pending.receiverId) {
         await this.offerToPeer(pending.receiverId);
       }
@@ -1043,6 +1113,24 @@ class SecureMicService {
    * capturing; refuses to capture on Android if that fails.
    */
   async startSessionExplicit(): Promise<void> {
+    if (this.sessionActive) {
+      return;
+    }
+    if (this.startingSessionPromise) {
+      return this.startingSessionPromise;
+    }
+    const task = this.startSessionExplicitInner();
+    this.startingSessionPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.startingSessionPromise === task) {
+        this.startingSessionPromise = null;
+      }
+    }
+  }
+
+  private async startSessionExplicitInner(): Promise<void> {
     if (this.snapshot.role !== 'sender' || !this.signaling || !this.api) {
       throw new Error('Connect as sender before starting.');
     }
@@ -1061,10 +1149,16 @@ class SecureMicService {
           throw new Error('Microphone permission was denied.');
         }
       }
-      if (this.snapshot.videoEnabled) {
+      let wantVideo = this.snapshot.videoEnabled;
+      let videoDeferredError: string | null = null;
+      if (wantVideo) {
         if (!(await requestCameraPermission())) {
-          this.update({connectionState: 'PERMISSION_REQUIRED'});
-          throw new Error('Camera permission was denied.');
+          if (!this.snapshot.audioEnabled) {
+            this.update({connectionState: 'PERMISSION_REQUIRED'});
+            throw new Error('Camera permission was denied.');
+          }
+          wantVideo = false;
+          videoDeferredError = 'Camera permission was denied on sender.';
         }
       }
       const notificationsGranted = this.settings?.notifications
@@ -1073,8 +1167,8 @@ class SecureMicService {
       if (Platform.OS === 'android') {
         const serviceStarted = await startMicForegroundService(
           `${this.snapshot.audioEnabled ? 'Microphone' : ''}` +
-            `${this.snapshot.audioEnabled && this.snapshot.videoEnabled ? ' + ' : ''}` +
-            `${this.snapshot.videoEnabled ? 'Camera' : ''} live. Tap Stop to end.`,
+            `${this.snapshot.audioEnabled && wantVideo ? ' + ' : ''}` +
+            `${wantVideo ? 'Camera' : ''} live. Tap Stop to end.`,
         );
         if (!serviceStarted) {
           throw new Error(
@@ -1083,33 +1177,61 @@ class SecureMicService {
               'Stop notification.',
           );
         }
+        if (wantVideo) {
+          await ensureMicForegroundService(true).catch(() => false);
+        }
       }
       const facing = this.snapshot.cameraFacing === 'rear' ? 'rear' : 'front';
-      const stream = await getUserMedia({
-        audio: this.snapshot.audioEnabled ? audioConstraints() : false,
-        video: this.snapshot.videoEnabled
-          ? videoConstraints(facing, this.snapshot.quality)
-          : false,
-      });
+      let stream: MediaStream;
+      if (this.snapshot.audioEnabled && wantVideo) {
+        try {
+          stream = await getUserMedia({
+            audio: audioConstraints(),
+            video: videoConstraints(facing, this.snapshot.quality),
+          });
+        } catch (combinedErr) {
+          // On Android 11-15 in background/lock, Camera2 can fail while mic succeeds.
+          // Acquire audio cleanly so live listening never aborts.
+          stream = await getUserMedia({audio: audioConstraints(), video: false});
+          wantVideo = false;
+          videoDeferredError = errMsg(
+            combinedErr,
+            'Camera could not start in background; audio is live.',
+          );
+        }
+      } else {
+        stream = await getUserMedia({
+          audio: this.snapshot.audioEnabled ? audioConstraints() : false,
+          video: wantVideo
+            ? videoConstraints(facing, this.snapshot.quality)
+            : false,
+        });
+      }
       if (generation !== this.generation) {
         asStream(stream).getTracks().forEach(t => asTrack(t).stop());
         return;
       }
       asStream(stream).getTracks().forEach(t=>{asTrack(t).enabled=true;});
-      if (this.snapshot.videoEnabled && asStream(stream).getVideoTracks().length===0)
+      const hasVideo = asStream(stream).getVideoTracks().length > 0;
+      if (wantVideo && !hasVideo)
         throw new Error('Camera gave no video track. Check camera permission on sender.');
       if (this.snapshot.audioEnabled && asStream(stream).getAudioTracks().length===0)
         throw new Error('Microphone gave no audio track. Check mic permission on sender.');
       this.localStream = stream;
       this.watchLocalVideoMute(stream);
       this.update({trackDiag: 'sender '+diagOf(stream)});
-      await this.api.startSession(this.flags());
+      await this.api.startSession({
+        ...this.flags(),
+        videoEnabled: hasVideo,
+      });
       this.sessionActive = true;
       this.update({
         status: 'live',
         connectionState: 'LIVE',
-        cameraFacing: this.snapshot.videoEnabled ? facing : this.snapshot.cameraFacing,
-        localStreamUrl: asStream(stream).getVideoTracks().length ? asStream(stream).toURL() : null,
+        videoEnabled: hasVideo,
+        error: videoDeferredError,
+        cameraFacing: hasVideo ? facing : this.snapshot.cameraFacing,
+        localStreamUrl: hasVideo ? asStream(stream).toURL() : null,
         notice: notificationsGranted
           ? null
           : 'Notifications are off: the Stop notification may be hidden ' +
@@ -1117,8 +1239,8 @@ class SecureMicService {
       });
       await updateMicForegroundService(
         `${this.snapshot.audioEnabled ? 'Microphone' : ''}` +
-          `${this.snapshot.audioEnabled && this.snapshot.videoEnabled ? ' + ' : ''}` +
-          `${this.snapshot.videoEnabled ? 'Camera' : ''} live. Tap Stop to end.`,
+          `${this.snapshot.audioEnabled && hasVideo ? ' + ' : ''}` +
+          `${hasVideo ? 'Camera' : ''} live. Tap Stop to end.`,
       );
       this.update({streamState: 'live'});
       for (const receiver of this.receivers.values()) {
@@ -1132,7 +1254,7 @@ class SecureMicService {
       this.localStream &&
         asStream(this.localStream).getTracks().forEach(t => asTrack(t).stop());
       this.localStream = null;
-      const message = error instanceof Error ? error.message : 'Could not start.';
+      const message = errMsg(error, 'Could not start.');
       this.update({
         status: 'error',
         connectionState:
@@ -1259,7 +1381,7 @@ class SecureMicService {
     quality: VideoQuality,
   ): Promise<MediaStreamTrack | null> {
     if (!this.localStream) {
-      return null;
+      throw new Error('No active local stream on sender.');
     }
     const existing = asStream(this.localStream).getVideoTracks()[0];
     if (existing && !asTrack(existing).muted &&
@@ -1282,24 +1404,48 @@ class SecureMicService {
       }
     }
     if (!(await requestCameraPermission())) {
-      this.update({connectionState: 'PERMISSION_REQUIRED', error: 'Camera permission was denied.'});
-      return null;
+      this.update({connectionState: 'PERMISSION_REQUIRED', error: 'Camera permission was denied on sender.'});
+      throw new Error('Camera permission was denied on sender.');
     }
-    const stream = await getUserMedia({
-      audio: false,
-      video: videoConstraints(facing, quality),
-    });
+    if (Platform.OS === 'android') {
+      await ensureMicForegroundService(true).catch(() => false);
+    }
+    let stream: MediaStream | null = null;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2 && !stream; attempt++) {
+      try {
+        stream = await getUserMedia({
+          audio: false,
+          video: videoConstraints(facing, quality),
+        });
+      } catch (err) {
+        lastError = err;
+        stream = null;
+        if (attempt === 0) {
+          await new Promise(r => setTimeout(r, 300));
+        }
+      }
+    }
+    if (!stream) {
+      const msg = errMsg(lastError, 'Could not start camera on sender.');
+      this.update({error: msg});
+      throw new Error(msg);
+    }
     const track = asStream(stream).getVideoTracks()[0];
     if (!track) {
-      return null;
+      throw new Error('Camera returned no video track on sender.');
     }
+    asTrack(track).enabled = true;
     asStream(this.localStream).addTrack(track);
     await this.publishTrack(track);
+    this.watchLocalVideoMute(this.localStream);
     this.update({
       videoEnabled: true,
       cameraFacing: facing,
       quality,
+      error: null,
       localStreamUrl: asStream(this.localStream).toURL(),
+      trackDiag: 'sender ' + diagOf(this.localStream),
     });
     return track;
   }
@@ -1322,8 +1468,40 @@ class SecureMicService {
     if (!this.localStream) {
       return;
     }
+    const trackId = asTrack(track).id;
+    const trackKind = asTrack(track).kind;
     for (const [deviceId, pc] of this.peers) {
-      asPeer(pc).addTrack(track, this.localStream);
+      const peer = asPeer(pc);
+      const senders = peer.getSenders();
+      const alreadyAttached = senders.some(
+        sd => sd.track && asTrack(sd.track).id === trackId,
+      );
+      if (!alreadyAttached) {
+        const transceivers =
+          (pc as {getTransceivers?: () => Array<{sender?: unknown; receiver?: {track?: {kind?: string}}}>}).getTransceivers?.() ?? [];
+        const reusable = senders.find(sd => {
+          const sdKind = (sd.track as {kind?: string} | null)?.kind;
+          if (sdKind === trackKind) return true;
+          const tr = transceivers.find(t => t.sender === sd);
+          return !sd.track && tr?.receiver?.track?.kind === trackKind;
+        });
+        let replaced = false;
+        if (reusable) {
+          try {
+            await reusable.replaceTrack(track);
+            replaced = true;
+          } catch {
+            replaced = false;
+          }
+        }
+        if (!replaced) {
+          try {
+            peer.addTrack(track, this.localStream);
+          } catch {
+            // Peer may be closing or already tracking; offerToPeer reconciles.
+          }
+        }
+      }
       await this.offerToPeer(deviceId);
     }
   }
@@ -1476,19 +1654,39 @@ class SecureMicService {
       // One-time Allow already given: a Play control auto-starts the
       // stream (previously it was rejected 'No active session' and
       // Play silently did nothing).
-      if (this.persistentAuth && (command === 'AUDIO_ON' || command === 'VIDEO_ON')) {
+      if (
+        this.persistentAuth &&
+        (command === 'AUDIO_ON' ||
+          command === 'VIDEO_ON' ||
+          command === 'CAMERA_FRONT' ||
+          command === 'CAMERA_BACK')
+      ) {
+        const wantsVideo = command !== 'AUDIO_ON';
         try {
+          if (wantsVideo) {
+            this.videoStartedByRemote = true;
+          }
           this.update({
             audioEnabled: true,
-            videoEnabled: command === 'VIDEO_ON',
+            videoEnabled: wantsVideo,
+            ...(command === 'CAMERA_FRONT' || command === 'CAMERA_BACK'
+              ? {cameraFacing: command === 'CAMERA_FRONT' ? 'front' : 'rear'}
+              : {}),
             remotePermissions: {...ALL_PERMISSIONS},
             remoteCameraAllowed: true,
           });
           await this.startSessionExplicit();
           await this.offerToPeer(from);
+          const hasVideo =
+            Boolean(this.localStream) &&
+            asStream(this.localStream as MediaStream).getVideoTracks().length > 0;
+          if (wantsVideo && !hasVideo) {
+            reject(this.snapshot.error || 'Camera could not start on sender.');
+            return;
+          }
           this.sendControlResult(from, command, true);
         } catch (err) {
-          reject(err instanceof Error ? err.message : 'Could not start stream.');
+          reject(errMsg(err, 'Could not start stream.'));
         }
         return;
       }
@@ -1539,9 +1737,11 @@ class SecureMicService {
           const facing =
             this.snapshot.cameraFacing === 'rear' ? 'rear' : 'front';
           const track = await this.ensureVideoTrack(facing, quality);
-          if (track) {
-            asTrack(track).enabled = true;
+          if (!track) {
+            reject(this.snapshot.error || 'Could not start camera on sender.');
+            return;
           }
+          asTrack(track).enabled = true;
           break;
         }
         case 'VIDEO_OFF':
@@ -1551,10 +1751,14 @@ class SecureMicService {
         case 'CAMERA_FRONT':
         case 'CAMERA_BACK': {
           this.videoStartedByRemote = true;
-          await this.switchCamera(
+          const switched = await this.switchCamera(
             command === 'CAMERA_FRONT' ? 'front' : 'rear',
             quality,
           );
+          if (!switched) {
+            reject(this.snapshot.error || 'Camera switch failed on sender.');
+            return;
+          }
           break;
         }
         case 'CAMERA_BOTH': {
@@ -1575,7 +1779,7 @@ class SecureMicService {
       }
       this.sendControlResult(from, command, true);
     } catch (error) {
-      reject(error instanceof Error ? error.message : 'Command failed.');
+      reject(errMsg(error));
     }
   }
 
@@ -1867,6 +2071,7 @@ class SecureMicService {
       // offers at the receiver. Renegotiation re-enters via queue
       // after the answer lands (state back to stable).
       if (st === 'have-local-offer' || st === 'have-remote-offer') {
+        this.pendingOfferDevices.add(deviceId);
         return;
       }
       if (asPeer(existingPc).connectionState === 'closed' ||
@@ -1996,8 +2201,9 @@ class SecureMicService {
     return pc;
   }
 
-  private handleAnswer(payload: SdpPayload): Promise<void> {
-    return this.enqueueSignaling(payload.from, async () => {
+  private async handleAnswer(payload: SdpPayload): Promise<void> {
+    let shouldRenegotiate = false;
+    await this.enqueueSignaling(payload.from, async () => {
       const pc = this.peers.get(payload.from);
       if (!pc || !payload.sdp) {
         return;
@@ -2015,7 +2221,11 @@ class SecureMicService {
       this.lastRemoteAnswerSdp.set(payload.from, payload.sdp);
       this.remoteDescriptionSet.add(payload.from);
       await this.flushQueuedIce(payload.from);
+      shouldRenegotiate = this.pendingOfferDevices.delete(payload.from);
     });
+    if (shouldRenegotiate) {
+      await this.offerToPeer(payload.from);
+    }
   }
 
   private async handleIce(payload: IcePayload): Promise<void> {
@@ -2192,6 +2402,7 @@ class SecureMicService {
     this.queuedIce.delete(deviceId);
     this.lastAnsweredOfferSdp.delete(deviceId);
     this.lastRemoteAnswerSdp.delete(deviceId);
+    this.pendingOfferDevices.delete(deviceId);
     const mt = this.mutedRecoveryTimers.get(deviceId);
     if (mt) { clearTimeout(mt); this.mutedRecoveryTimers.delete(deviceId); }
     const timer = this.reconnectTimers.get(deviceId);
@@ -2208,6 +2419,7 @@ class SecureMicService {
     }
     this.receivers.clear();
     this.pendingOffer = null;
+    this.pendingOfferDevices.clear();
     this.update({pendingPairing: null, pendingSessionRequest: null});
     this.sessionActive = false;
     this.videoStartedByRemote = false;

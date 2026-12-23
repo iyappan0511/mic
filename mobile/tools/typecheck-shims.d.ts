@@ -73,7 +73,7 @@ declare module 'react-native' {
     ): void;
   };
   export const PermissionsAndroid: {
-    PERMISSIONS: {RECORD_AUDIO: string; POST_NOTIFICATIONS: string};
+    PERMISSIONS: {RECORD_AUDIO: string; CAMERA: string; POST_NOTIFICATIONS: string};
     RESULTS: {GRANTED: string; DENIED: string; NEVER_ASK_AGAIN: string};
     check(permission: string): Promise<boolean>;
     request(

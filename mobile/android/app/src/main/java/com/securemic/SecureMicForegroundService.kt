@@ -130,12 +130,15 @@ open class SecureMicForegroundService : Service() {
             micOn = prefs.getBoolean(KEY_MIC_ON, true)
             cameraOn = prefs.getBoolean(KEY_CAMERA_ON, true)
             receiverCount = prefs.getInt(KEY_RECEIVER_COUNT, 1)
-            started = true
-            isServiceRunning = true
             acquireLocks()
             startForegroundCompat(buildNotification())
+            started = true
+            isServiceRunning = true
             true
         } catch (_: Exception) {
+            releaseLocks()
+            started = false
+            isServiceRunning = false
             false
         }
     }
@@ -198,7 +201,16 @@ open class SecureMicForegroundService : Service() {
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, serviceTypes())
+            try {
+                startForeground(NOTIFICATION_ID, notification, serviceTypes())
+            } catch (e: Exception) {
+                if (!cameraOn) throw e
+                // Android 14+ restricts CAMERA FGS when restored or upgraded in background;
+                // fall back to MICROPHONE-only so sticky audio keeps running.
+                cameraOn = false
+                micOn = true
+                startForeground(NOTIFICATION_ID, buildNotification(), serviceTypes())
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -207,7 +219,9 @@ open class SecureMicForegroundService : Service() {
     private fun notifyNow() {
         // Re-assert foreground state so a mic->camera type change is
         // registered with the OS (and its privacy indicators).
-        startForegroundCompat(buildNotification())
+        try {
+            startForegroundCompat(buildNotification())
+        } catch (_: Exception) {}
     }
 
     private fun buildNotification(): Notification {

@@ -93,13 +93,19 @@ object SecureMicBridge {
         ContextCompat.checkSelfPermission(context, permission) ==
             PackageManager.PERMISSION_GRANTED
 
-    /** Legacy mic-only start (existing JS): title/text kept for compat. */
+    /** Legacy start helper: assert camera FGS too whenever CAMERA is already granted. */
     fun startService(
         context: ReactApplicationContext,
         @Suppress("UNUSED_PARAMETER") title: String,
         @Suppress("UNUSED_PARAMETER") text: String,
         promise: Promise,
-    ) = startStreaming(context, micOn = true, cameraOn = false, receiverCount = 1, promise)
+    ) = startStreaming(
+        context,
+        micOn = true,
+        cameraOn = granted(context, Manifest.permission.CAMERA),
+        receiverCount = 1,
+        promise,
+    )
 
     fun startStreaming(
         context: ReactApplicationContext,

@@ -1,4 +1,4 @@
-import {PermissionsAndroid, Platform} from 'react-native';
+import {AppState, PermissionsAndroid, Platform} from 'react-native';
 
 /**
  * Runtime permissions. The Sender app asks for mic/camera/notification
@@ -27,17 +27,24 @@ async function requestAndroid(
   message: string,
 ): Promise<boolean> {
   const perm = permission(name);
-  const already = await PermissionsAndroid.check(perm);
+  const already = await PermissionsAndroid.check(perm).catch(() => false);
   if (already) {
     return true;
   }
-  const result = await PermissionsAndroid.request(perm, {
-    title,
-    message,
-    buttonPositive: 'Allow',
-    buttonNegative: 'Cancel',
-  });
-  return result === PermissionsAndroid.RESULTS.GRANTED;
+  if (AppState?.currentState && AppState.currentState !== 'active') {
+    return false;
+  }
+  try {
+    const result = await PermissionsAndroid.request(perm, {
+      title,
+      message,
+      buttonPositive: 'Allow',
+      buttonNegative: 'Cancel',
+    });
+    return result === PermissionsAndroid.RESULTS.GRANTED;
+  } catch {
+    return false;
+  }
 }
 
 export async function requestMicrophonePermission(): Promise<boolean> {
@@ -72,10 +79,17 @@ export async function requestNotificationPermission(): Promise<boolean> {
     return true;
   }
   if (await PermissionsAndroid.check(permission('POST_NOTIFICATIONS'))) return true;
-  const result = await PermissionsAndroid.request(
-    permission('POST_NOTIFICATIONS'),
-  );
-  return result === PermissionsAndroid.RESULTS.GRANTED;
+  if (AppState?.currentState && AppState.currentState !== 'active') {
+    return false;
+  }
+  try {
+    const result = await PermissionsAndroid.request(
+      permission('POST_NOTIFICATIONS'),
+    );
+    return result === PermissionsAndroid.RESULTS.GRANTED;
+  } catch {
+    return false;
+  }
 }
 
 export interface SenderPermissionState {

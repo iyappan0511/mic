@@ -1,4 +1,4 @@
-import {NativeEventEmitter, NativeModules, Platform} from 'react-native';
+import {AppState, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform} from 'react-native';
 
 /**
  * Bridge to the Android microphone foreground service
@@ -48,6 +48,7 @@ export type ForegroundServiceState =
   | 'failed';
 
 let fgsState: ForegroundServiceState = 'off';
+let cameraAssertedInFgs = false;
 const fgsListeners = new Set<(state: ForegroundServiceState) => void>();
 
 export function getForegroundServiceState(): ForegroundServiceState {
@@ -88,12 +89,26 @@ export async function startMicForegroundService(
     // camera on screen lock. Fall back to legacy mic-only start if
     // camera permission is not granted yet.
     let started = false;
+    let camGranted = false;
     try {
-      started = nativeModule.startStreaming
-        ? await nativeModule.startStreaming(true, true, 1)
-        : await nativeModule.startService('Quiwe', detail);
+      const camPerm = (PermissionsAndroid.PERMISSIONS?.CAMERA ??
+        'android.permission.CAMERA') as Parameters<typeof PermissionsAndroid.check>[0];
+      camGranted = await PermissionsAndroid.check(camPerm).catch(() => false);
+    } catch {
+      camGranted = false;
+    }
+    try {
+      if (nativeModule.startStreaming) {
+        started = await nativeModule.startStreaming(true, camGranted, 1);
+        if (started && camGranted) {
+          cameraAssertedInFgs = true;
+        }
+      } else {
+        started = await nativeModule.startService('Quiwe', detail);
+      }
     } catch {
       started = await nativeModule.startService('Quiwe', detail);
+      cameraAssertedInFgs = false;
     }
     setFgsState(started ? 'live-notification' : 'failed');
     return started;
@@ -121,6 +136,7 @@ export async function updateMicForegroundService(detail: string): Promise<void> 
 
 export async function stopMicForegroundService(): Promise<void> {
   // No native call when the service never started (Connect path).
+  cameraAssertedInFgs = false;
   if (fgsState === 'off') {
     return;
   }
@@ -166,8 +182,24 @@ export function onMicStopRequested(callback: () => void): () => void {
  *  battery saver). No-op if already live. Caller gates on mic
  *  permission; a background-start rejection just returns false and
  *  the watchdog retries on foreground/network-return. */
-export async function ensureMicForegroundService(): Promise<boolean> {
+export async function ensureMicForegroundService(preferCamera = false): Promise<boolean> {
   if (fgsState === 'live-notification') {
+    if (
+      (preferCamera || (!cameraAssertedInFgs && AppState?.currentState === 'active')) &&
+      nativeModule?.startStreaming
+    ) {
+      try {
+        const camPerm = (PermissionsAndroid.PERMISSIONS?.CAMERA ??
+          'android.permission.CAMERA') as Parameters<typeof PermissionsAndroid.check>[0];
+        const hasCam = await PermissionsAndroid.check(camPerm).catch(() => false);
+        if (hasCam) {
+          const ok = await nativeModule.startStreaming(true, true, 1);
+          if (ok) cameraAssertedInFgs = true;
+        }
+      } catch {
+        // Keep baseline microphone FGS alive even if camera upgrade fails in background.
+      }
+    }
     return true;
   }
   return startMicForegroundService();

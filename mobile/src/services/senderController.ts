@@ -243,6 +243,7 @@ class SenderController {
             void checkPermissionsSilent()
               .then(p => this.update({permissions: p}))
               .catch(() => undefined);
+            void ensureMicForegroundService(true);
             void secureMic.recoverMediaIfNeeded();
             wakeNow();
           } else if (this.state.persistentAuth) {
@@ -530,7 +531,7 @@ class SenderController {
     }
     if (this.attached && this.signaling?.connected) {
       this.startWatchdog();
-      void ensureMicForegroundService();
+      void ensureMicForegroundService(AppState?.currentState === 'active');
       if (!this.state.serverConnected) {
         this.update({serverConnected: true, notice: null});
       }
@@ -544,7 +545,7 @@ class SenderController {
         this.retryAttempt = 0;
         this.update({serverConnected: true, notice: null});
         void saveSenderRecoveryConfig(creds.deviceId, SOCKET_URL);
-        void ensureMicForegroundService();
+        void ensureMicForegroundService(AppState?.currentState === 'active');
         await this.attachSignaling(api, creds, settings, forceImmediate);
         await this.refreshPaired(api);
         await this.pollPending(api);
@@ -604,12 +605,12 @@ class SenderController {
       /* Quickshare27: FGS starts at Connect itself (not only on
        * stream start) and stays while paired until Revoke. */
       this.startWatchdog();
-      void ensureMicForegroundService();
+      void ensureMicForegroundService(AppState?.currentState === 'active');
       setTimeout(() => {
         void (async () => {
           this.startWatchdog();
           void saveSenderRecoveryConfig(creds.deviceId, SOCKET_URL);
-          await ensureMicForegroundService();
+          await ensureMicForegroundService(AppState?.currentState === 'active');
           await this.attachSignaling(api, creds, settings, true).catch(() => undefined);
           await this.refreshPaired(api);
           await this.pollPending(api);

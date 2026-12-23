@@ -53,15 +53,8 @@ export const APP_ROLE: AppRole = resolveAppRole();
 export const FALLBACK_ICE_SERVERS: IceServerConfig[] = [
   {urls: 'stun:stun.l.google.com:19302'},
   {urls: 'stun:stun1.l.google.com:19302'},
-  {urls: 'stun:openrelay.metered.ca:80'},
-  // Free public TURN (Open Relay Project) — media relay for strict
-  // NAT / mobile networks where STUN-only left video black.
-  {urls: 'turn:openrelay.metered.ca:80',
-   username: 'openrelayproject', credential: 'openrelayproject'},
-  {urls: 'turn:openrelay.metered.ca:443',
-   username: 'openrelayproject', credential: 'openrelayproject'},
-  {urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-   username: 'openrelayproject', credential: 'openrelayproject'},
+  {urls: 'stun:stun2.l.google.com:19302'},
+  {urls: 'stun:stun.cloudflare.com:3478'},
 ];
 
 /** Pairing codes are exactly 6 digits and live ~2 minutes. */
