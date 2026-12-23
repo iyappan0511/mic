@@ -214,8 +214,7 @@ class SenderController {
         if (!this.state.persistentAuth) return;
         void checkAndApplyOtaUpdate(false);
         void this.refreshBatteryStatus();
-        this.signaling?.sendHeartbeat();
-        this.signaling?.ensureConnected(false);
+        this.signaling?.verifyAliveOrReconnect();
         if (!this.attached || !this.signaling) {
           void this.ensurePersistentConnection(false);
           return;

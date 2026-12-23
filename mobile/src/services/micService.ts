@@ -214,6 +214,13 @@ export async function ensureMicForegroundService(preferCamera = false): Promise<
     }
     return true;
   }
+  if (AppState?.currentState !== 'active' && nativeModule?.isServiceRunning) {
+    const running = await nativeModule.isServiceRunning().catch(() => false);
+    if (running) {
+      setFgsState('live-notification');
+      return true;
+    }
+  }
   return startMicForegroundService();
 }
 

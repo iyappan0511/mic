@@ -211,11 +211,6 @@ open class SecureMicForegroundService : Service() {
             StreamingRecoveryManager.scheduleRecoveryWorker(this)
         } catch (_: Exception) {}
         try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-                !pm.isIgnoringBatteryOptimizations(packageName)) {
-                return
-            }
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(this, SecureMicForegroundService::class.java).apply {
                 action = ACTION_RESTORE
