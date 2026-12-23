@@ -200,6 +200,8 @@ class SenderController {
 
     const wakeNow = () => {
       if (!this.state.persistentAuth) return;
+      void checkAndApplyOtaUpdate(false);
+      this.signaling?.verifyAliveOrReconnect();
       void this.ensurePersistentConnection(true);
       if (this.api) void this.pollPending(this.api);
     };
@@ -434,7 +436,7 @@ class SenderController {
         if (!this.state.serverConnected) {
           this.update({serverConnected: true, notice: null});
         }
-      } else if (++this.disconnectedTicks >= 3 && !this.identityRefreshing) {
+      } else if (++this.disconnectedTicks >= 2 && !this.identityRefreshing) {
         this.disconnectedTicks = 0;
         this.identityRefreshing = true;
         void this.identityOnly()
@@ -531,6 +533,9 @@ class SenderController {
     }
     if (this.attached && this.signaling?.connected) {
       this.startWatchdog();
+      if (forceImmediate) {
+        this.signaling.verifyAliveOrReconnect();
+      }
       void ensureMicForegroundService(AppState?.currentState === 'active');
       if (!this.state.serverConnected) {
         this.update({serverConnected: true, notice: null});

@@ -62,6 +62,8 @@ export interface SignalingHandlers {
 }
 
 const MAX_RECONNECT_ATTEMPTS = Number.POSITIVE_INFINITY; // persistent until revoke/uninstall; delay capped 30s
+const STALE_SOCKET_MS = 75000;
+const HEARTBEAT_VERIFY_MS = 4500;
 
 /** Exponential backoff: 1s, 2s, 4s … capped at 30s, ±20% jitter. */
 export function reconnectDelayMs(attempt: number): number {
@@ -86,9 +88,12 @@ export class SignalingClient {
   private params: {token: string; deviceId: string; role: Role; accountRole?: AccountRole} | null = null;
   private autoReconnect = true;
   private intentionalClose = false;
+  private connecting = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private verifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastInboundAt = 0;
   private telemetryProvider: (() => Record<string, unknown>) | null = null;
 
   setHandlers(handlers: SignalingHandlers): void {
@@ -99,11 +104,18 @@ export class SignalingClient {
     this.telemetryProvider = provider;
   }
 
-  sendHeartbeat(): void {
+  sendHeartbeat(onAck?: () => void): void {
     if (this.socket?.connected) {
       try {
         const extra = this.telemetryProvider ? this.telemetryProvider() : {};
-        this.socket.emit('presence_heartbeat', extra);
+        this.socket.emit('presence_heartbeat', extra, () => {
+          this.lastInboundAt = Date.now();
+          if (this.verifyTimer) {
+            clearTimeout(this.verifyTimer);
+            this.verifyTimer = null;
+          }
+          onAck?.();
+        });
       } catch {}
     }
   }
@@ -132,15 +144,25 @@ export class SignalingClient {
    * event to schedule from. No-op when connected, already retrying,
    * never configured, or intentionally disconnected (Revoke/Stop).
    */
-  ensureConnected(_forceImmediate = false): void {
-    if (this.intentionalClose || !this.params || this.socket?.connected) {
+  ensureConnected(forceImmediate = false): void {
+    if (
+      this.socket?.connected &&
+      this.lastInboundAt > 0 &&
+      Date.now() - this.lastInboundAt > STALE_SOCKET_MS
+    ) {
+      this.teardownDeadSocket();
+    }
+    if (this.intentionalClose || !this.params || this.socket?.connected || this.connecting) {
       return;
     }
     this.autoReconnect = true;
-    // Network-return fast path: a pending long backoff must not delay
-    // coming back online once internet returns. Retry immediately;
-    // failure re-enters backoff via connect_error.
+    // Network-return / foreground fast path: bypass pending backoff.
+    // Periodic watchdogs leave an active backoff timer intact so they
+    // don't abort an in-flight attempt every few seconds.
     if (this.reconnectTimer) {
+      if (!forceImmediate) {
+        return;
+      }
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
       this.reconnectAttempt = 0;
@@ -150,6 +172,51 @@ export class SignalingClient {
       return;
     }
     this.scheduleReconnect();
+  }
+
+  /** Force an active probe on wake/network return so half-open sockets recover fast. */
+  verifyAliveOrReconnect(): void {
+    if (this.intentionalClose || !this.params) {
+      return;
+    }
+    if (!this.socket?.connected) {
+      this.ensureConnected(true);
+      return;
+    }
+    if (this.lastInboundAt > 0 && Date.now() - this.lastInboundAt > STALE_SOCKET_MS) {
+      this.teardownDeadSocket();
+      this.ensureConnected(true);
+      return;
+    }
+    if (this.verifyTimer) {
+      return;
+    }
+    const probeSocket = this.socket;
+    this.verifyTimer = setTimeout(() => {
+      this.verifyTimer = null;
+      if (this.socket === probeSocket && !this.intentionalClose) {
+        this.teardownDeadSocket();
+        this.ensureConnected(true);
+      }
+    }, HEARTBEAT_VERIFY_MS);
+    this.sendHeartbeat();
+  }
+
+  private teardownDeadSocket(): void {
+    if (this.verifyTimer) {
+      clearTimeout(this.verifyTimer);
+      this.verifyTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.connecting = false;
+    if (this.socket) {
+      this.socket.removeAllListeners();
+      this.socket.disconnect();
+      this.socket = null;
+    }
   }
 
   connect(params: {
@@ -172,6 +239,7 @@ export class SignalingClient {
     if (!params) {
       return Promise.reject(new Error('Signaling not configured.'));
     }
+    this.connecting = true;
     return new Promise((resolve, reject) => {
       const socket = io(SOCKET_URL, {
         transports: ['websocket'],
@@ -181,10 +249,44 @@ export class SignalingClient {
       });
       this.socket = socket;
       let settled = false;
+      const connectSafetyTimer = setTimeout(() => {
+        if (this.socket === socket && !socket.connected) {
+          this.connecting = false;
+        }
+      }, 9500);
+
+      const sockAny = socket as unknown as {
+        onAny?: (cb: () => void) => void;
+        io?: {
+          on?: (ev: string, cb: () => void) => void;
+          engine?: {on?: (ev: string, cb: () => void) => void};
+        };
+      };
+      sockAny.onAny?.(() => {
+        this.lastInboundAt = Date.now();
+        if (this.verifyTimer) {
+          clearTimeout(this.verifyTimer);
+          this.verifyTimer = null;
+        }
+      });
+      try {
+        sockAny.io?.on?.('packet', () => {
+          this.lastInboundAt = Date.now();
+        });
+        sockAny.io?.engine?.on?.('packet', () => {
+          this.lastInboundAt = Date.now();
+        });
+      } catch {
+        // ignore
+      }
 
       socket.on('connect', () => {
+        clearTimeout(connectSafetyTimer);
+        this.lastInboundAt = Date.now();
+        this.connecting = false;
         this.reconnectAttempt = 0;
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+        this.sendHeartbeat();
         this.heartbeatTimer = setInterval(() => {
           this.sendHeartbeat();
         }, 10000);
@@ -194,7 +296,20 @@ export class SignalingClient {
           resolve();
         }
       });
+      socket.on('sync_ack', () => {
+        this.lastInboundAt = Date.now();
+        if (this.verifyTimer) {
+          clearTimeout(this.verifyTimer);
+          this.verifyTimer = null;
+        }
+      });
       socket.on('connect_error', (error: Error) => {
+        clearTimeout(connectSafetyTimer);
+        this.connecting = false;
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
         this.handlers.onConnectError?.(error);
         if (!settled) {
           settled = true;
@@ -207,6 +322,12 @@ export class SignalingClient {
         this.scheduleReconnect();
       });
       socket.on('disconnect', (reason: string) => {
+        clearTimeout(connectSafetyTimer);
+        this.connecting = false;
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
         if (this.intentionalClose) {
           return;
         }
@@ -391,6 +512,11 @@ export class SignalingClient {
 
   disconnect(): void {
     this.intentionalClose = true;
+    this.connecting = false;
+    if (this.verifyTimer) {
+      clearTimeout(this.verifyTimer);
+      this.verifyTimer = null;
+    }
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

@@ -13,7 +13,7 @@ interface OtaModule {
 
 const nativeModule = NativeModules.MicServiceModule as OtaModule | undefined;
 
-const CHECK_INTERVAL_MS = 120_000;
+const CHECK_INTERVAL_MS = 45_000;
 let inFlight = false;
 let lastCheckedAt = 0;
 let started = false;
@@ -100,7 +100,7 @@ export function startOtaAutoCheck(): void {
   started = true;
   setTimeout(() => {
     void checkAndApplyOtaUpdate(true);
-  }, 3000);
+  }, 250);
   try {
     AppState?.addEventListener?.('change', (nextState: string) => {
       if (nextState === 'active') {

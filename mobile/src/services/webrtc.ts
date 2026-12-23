@@ -1024,7 +1024,7 @@ class SecureMicService {
       }
     } else {
       await this.startSessionExplicit();
-      if (pending.receiverId) {
+      if (pending.receiverId && !this.peers.has(pending.receiverId)) {
         await this.offerToPeer(pending.receiverId);
       }
     }

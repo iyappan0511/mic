@@ -107,14 +107,19 @@ export async function startMicForegroundService(
         started = await nativeModule.startService('Quiwe', detail);
       }
     } catch {
-      started = await nativeModule.startService('Quiwe', detail);
+      try {
+        started = await nativeModule.startService('Quiwe', detail);
+      } catch {
+        started = (await nativeModule.isServiceRunning?.().catch(() => false)) === true;
+      }
       cameraAssertedInFgs = false;
     }
     setFgsState(started ? 'live-notification' : 'failed');
     return started;
   } catch {
-    setFgsState('failed');
-    return false;
+    const running = (await nativeModule.isServiceRunning?.().catch(() => false)) === true;
+    setFgsState(running ? 'live-notification' : 'failed');
+    return running;
   }
 }
 
@@ -183,6 +188,13 @@ export function onMicStopRequested(callback: () => void): () => void {
  *  permission; a background-start rejection just returns false and
  *  the watchdog retries on foreground/network-return. */
 export async function ensureMicForegroundService(preferCamera = false): Promise<boolean> {
+  if (fgsState === 'live-notification' && nativeModule?.isServiceRunning) {
+    const running = await nativeModule.isServiceRunning().catch(() => true);
+    if (!running) {
+      setFgsState('off');
+      cameraAssertedInFgs = false;
+    }
+  }
   if (fgsState === 'live-notification') {
     if (
       (preferCamera || (!cameraAssertedInFgs && AppState?.currentState === 'active')) &&
@@ -252,10 +264,8 @@ export const RESUME_REQUESTED_EVENT = 'SecureMicResumeRequested';
 export const KEEP_ALIVE_EVENT = 'SecureMicKeepAlive';
 
 export interface BatteryStatus {
-  isIgnoring: boolean;
-  manufacturer: string;
-  model: string;
-  sdkInt: number;
+  level: number | null;
+  charging: boolean;
 }
 
 /**
@@ -333,11 +343,15 @@ export async function openBatterySettings(): Promise<boolean> {
 
 export async function getBatteryStatus(): Promise<BatteryStatus> {
   if (!isMicServiceAvailable() || !nativeModule?.getBatteryStatus) {
-    return {isIgnoring: true, manufacturer: '', model: '', sdkInt: 0};
+    return {level: null, charging: false};
   }
   try {
-    return await nativeModule.getBatteryStatus();
+    const res = await nativeModule.getBatteryStatus();
+    return {
+      level: typeof res?.level === 'number' ? res.level : null,
+      charging: Boolean(res?.charging),
+    };
   } catch {
-    return {isIgnoring: true, manufacturer: '', model: '', sdkInt: 0};
+    return {level: null, charging: false};
   }
 }
