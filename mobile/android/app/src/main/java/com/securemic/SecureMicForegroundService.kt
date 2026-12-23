@@ -1,5 +1,6 @@
 package com.securemic
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.net.wifi.WifiManager
 import androidx.core.app.NotificationCompat
 
@@ -40,6 +44,38 @@ open class SecureMicForegroundService : Service() {
     private var started = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    private val keepAliveHandler = Handler(Looper.getMainLooper())
+    private val keepAliveRunnable = object : Runnable {
+        override fun run() {
+            if (!started) return
+            try {
+                if (!SecureMicBridge.hasActiveReactInstance()) {
+                    ensureHeadlessJsRunning(force = true)
+                } else {
+                    SecureMicBridge.emitKeepAlive()
+                }
+            } catch (_: Exception) {}
+            keepAliveHandler.postDelayed(this, KEEP_ALIVE_INTERVAL_MS)
+        }
+    }
+
+    private fun startKeepAliveLoop() {
+        keepAliveHandler.removeCallbacks(keepAliveRunnable)
+        keepAliveHandler.postDelayed(keepAliveRunnable, KEEP_ALIVE_INTERVAL_MS)
+    }
+
+    private fun stopKeepAliveLoop() {
+        keepAliveHandler.removeCallbacks(keepAliveRunnable)
+    }
+
+    private fun ensureHeadlessJsRunning(force: Boolean = false) {
+        try {
+            if (force || !SecureMicBridge.hasActiveReactInstance()) {
+                startService(Intent(this, SecureMicHeadlessService::class.java))
+            }
+        } catch (_: Exception) {}
+    }
 
     /** Partial wake + low-latency wifi lock while live: screen lock and
      * battery saver (50%/10%) must not freeze capture/signaling.
@@ -80,12 +116,27 @@ open class SecureMicForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopStreaming()
+            ACTION_RESTORE -> {
+                if (started) {
+                    try { startForegroundCompat(buildNotification()) } catch (_: Exception) {}
+                    startKeepAliveLoop()
+                    ensureHeadlessJsRunning(false)
+                } else if (!restorePersistedStart()) {
+                    try {
+                        startForegroundCompat(buildNotification())
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } catch (_: Exception) {}
+                    stopSelf()
+                }
+            }
             ACTION_UPDATE -> {
                 if (!started && !restorePersistedStart()) {
                     stopSelf(); return START_STICKY
                 }
                 applyState(intent)
                 notifyNow()
+                startKeepAliveLoop()
+                ensureHeadlessJsRunning(false)
             }
             ACTION_START -> {
                 if (intent.getBooleanExtra(EXTRA_EXPLICIT_USER_START, false) != true) {
@@ -99,6 +150,8 @@ open class SecureMicForegroundService : Service() {
                 persistStart()
                 acquireLocks()
                 startForegroundCompat(buildNotification())
+                startKeepAliveLoop()
+                ensureHeadlessJsRunning(false)
             }
             else -> {
                 /* START_STICKY restart after process kill arrives with a
@@ -127,13 +180,16 @@ open class SecureMicForegroundService : Service() {
         return try {
             val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             if (!prefs.getBoolean(KEY_STARTED, false)) return false
-            micOn = prefs.getBoolean(KEY_MIC_ON, true)
-            cameraOn = prefs.getBoolean(KEY_CAMERA_ON, true)
+            // Idle background revival stays remoteMessaging-capable until active session upgrades.
+            micOn = false
+            cameraOn = false
             receiverCount = prefs.getInt(KEY_RECEIVER_COUNT, 1)
             acquireLocks()
             startForegroundCompat(buildNotification())
             started = true
             isServiceRunning = true
+            startKeepAliveLoop()
+            ensureHeadlessJsRunning(force = true)
             true
         } catch (_: Exception) {
             releaseLocks()
@@ -150,23 +206,57 @@ open class SecureMicForegroundService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun scheduleSwipeRecovery() {
+        try {
+            StreamingRecoveryManager.scheduleRecoveryWorker(this)
+        } catch (_: Exception) {}
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                !pm.isIgnoringBatteryOptimizations(packageName)) {
+                return
+            }
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(this, SecureMicForegroundService::class.java).apply {
+                action = ACTION_RESTORE
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(this, 3, intent, flags)
+            } else {
+                PendingIntent.getService(this, 3, intent, flags)
+            }
+            am.set(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 2000L,
+                pending,
+            )
+        } catch (_: Exception) {}
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Swipe from Recents must NOT kill a connected sender: keep the
         // foreground service (and process) alive. Only explicit Stop /
         // Revoke ends it. Some OEMs still force-stop; JS guide tells the
         // user to lock the app in Recents.
         if (started) {
-            try { start(this, micOn, cameraOn, receiverCount) } catch (_: Exception) {}
+            persistStart()
+            acquireLocks()
+            startKeepAliveLoop()
+            ensureHeadlessJsRunning(force = true)
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (started) {
+                    ensureHeadlessJsRunning(force = true)
+                }
+            }, 1000L)
+            scheduleSwipeRecovery()
         }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        stopKeepAliveLoop()
         releaseLocks()
-        /* Explicit stopService (Revoke/JS stop) lands here: do not let
-         * a later sticky restart resurrect it. A hard process kill
-         * does not run onDestroy, so persisted start survives that. */
-        if (started) clearPersistedStart()
         started = false
         isServiceRunning = false
         super.onDestroy()
@@ -180,6 +270,7 @@ open class SecureMicForegroundService : Service() {
     }
 
     private fun stopStreaming() {
+        stopKeepAliveLoop()
         releaseLocks()
         clearPersistedStart()
         started = false
@@ -193,9 +284,13 @@ open class SecureMicForegroundService : Service() {
         var types = 0
         if (micOn) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         if (cameraOn) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-        // A stream with both off still needs a declared type on API 34+;
-        // microphone is the baseline type for this service.
-        if (types == 0) types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (types == 0) {
+            types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+        }
         return types
     }
 
@@ -204,12 +299,21 @@ open class SecureMicForegroundService : Service() {
             try {
                 startForeground(NOTIFICATION_ID, notification, serviceTypes())
             } catch (e: Exception) {
-                if (!cameraOn) throw e
-                // Android 14+ restricts CAMERA FGS when restored or upgraded in background;
-                // fall back to MICROPHONE-only so sticky audio keeps running.
-                cameraOn = false
-                micOn = true
-                startForeground(NOTIFICATION_ID, buildNotification(), serviceTypes())
+                if (cameraOn) {
+                    // Android 14+ restricts CAMERA FGS when restored or upgraded in background;
+                    // fall back to MICROPHONE-only (and then REMOTE_MESSAGING if needed).
+                    cameraOn = false
+                    try {
+                        startForeground(NOTIFICATION_ID, buildNotification(), serviceTypes())
+                        return
+                    } catch (_: Exception) {}
+                }
+                if (micOn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    micOn = false
+                    startForeground(NOTIFICATION_ID, buildNotification(), serviceTypes())
+                    return
+                }
+                throw e
             }
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -268,6 +372,7 @@ open class SecureMicForegroundService : Service() {
         const val ACTION_START = "com.securemic.action.START_STREAMING"
         const val ACTION_UPDATE = "com.securemic.action.UPDATE_STREAMING"
         const val ACTION_STOP = "com.securemic.action.STOP_STREAMING"
+        private const val ACTION_RESTORE = "com.securemic.action.RESTORE_STREAMING"
         const val EXTRA_EXPLICIT_USER_START = "explicitUserStart"
         const val EXTRA_MIC_ON = "micOn"
         const val EXTRA_CAMERA_ON = "cameraOn"
@@ -279,6 +384,7 @@ open class SecureMicForegroundService : Service() {
         private const val KEY_MIC_ON = "micOn"
         private const val KEY_CAMERA_ON = "cameraOn"
         private const val KEY_RECEIVER_COUNT = "receiverCount"
+        private const val KEEP_ALIVE_INTERVAL_MS = 10_000L
 
         /** Explicit user start only — callers must have checked permissions. */
         fun start(context: Context, micOn: Boolean, cameraOn: Boolean, receiverCount: Int) {
@@ -309,6 +415,10 @@ open class SecureMicForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            try {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_STARTED, false).apply()
+            } catch (_: Exception) {}
             context.stopService(Intent(context, SecureMicForegroundService::class.java))
         }
     }

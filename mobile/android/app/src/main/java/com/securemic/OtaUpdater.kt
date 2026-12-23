@@ -289,9 +289,11 @@ object OtaUpdater {
                     .apply()
                 val app = appCtx as? ReactApplication ?: return@post
                 app.reactHost?.reload("OTA update")
-                if (wasInBackground && SecureMicForegroundService.isServiceRunning) {
+                if (SecureMicForegroundService.isServiceRunning) {
                     Handler(Looper.getMainLooper()).postDelayed({
-                        if (SecureMicForegroundService.isServiceRunning) {
+                        if (SecureMicForegroundService.isServiceRunning &&
+                            (wasInBackground || !SecureMicBridge.hasActiveReactInstance())
+                        ) {
                             try {
                                 appCtx.startService(
                                     Intent(appCtx, SecureMicHeadlessService::class.java),

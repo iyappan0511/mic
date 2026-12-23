@@ -27,7 +27,7 @@ class BootReceiver : BroadcastReceiver() {
                 StreamingRecoveryManager.onBoot(context, lockedBoot = false)
                 try {
                     SecureMicForegroundService.start(
-                        context, micOn = true, cameraOn = true, receiverCount = 1)
+                        context, micOn = false, cameraOn = false, receiverCount = 1)
                 } catch (_: Exception) {}
                 try {
                     val launch = context.packageManager
