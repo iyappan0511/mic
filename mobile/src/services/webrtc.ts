@@ -243,6 +243,22 @@ function errMsg(err: unknown, fallback = 'Command failed.'): string {
   return fallback;
 }
 
+function withWebRtcTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    work.then(
+      val => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 function stopAndReleaseTrack(track: MediaStreamTrack): void {
   const t = asTrack(track);
   try { t.stop(); } catch {}
@@ -280,7 +296,11 @@ async function getUserMedia(constraints: Record<string, unknown>): Promise<Media
   let lastError: unknown;
   for (const candidate of attempts) {
     try {
-      const stream = await md.getUserMedia(candidate);
+      const stream = await withWebRtcTimeout(
+        md.getUserMedia(candidate),
+        8000,
+        'Microphone/camera access timed out.',
+      );
       asStream(stream).getTracks().forEach(t => {
         asTrack(t).enabled = true;
       });
@@ -430,6 +450,7 @@ class SecureMicService {
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private cameraSwitchQueue: Promise<unknown> = Promise.resolve();
   private pendingOfferDevices = new Set<string>();
+  private lastOfferSentAt = new Map<string, number>();
   private startingSessionPromise: Promise<void> | null = null;
   private pendingVideoError: string | null = null;
 
@@ -476,7 +497,9 @@ class SecureMicService {
 
   private enqueueSignaling(deviceId: string, job: () => Promise<void>): Promise<void> {
     const prev = this.signalingQueues.get(deviceId) ?? Promise.resolve();
-    const next = prev.then(job, job);
+    const guarded = () =>
+      withWebRtcTimeout(job(), 15000, 'WebRTC signaling operation timed out.');
+    const next = prev.then(guarded, guarded);
     this.signalingQueues.set(deviceId, next.catch(() => undefined));
     return next;
   }
@@ -755,12 +778,16 @@ class SecureMicService {
       onCameraControl: payload => void this.handleControl(payload, true),
       onAudioControl: payload => void this.handleControl(payload, true),
       onReconnectRequest: payload => {
-        if (
-          this.sessionActive &&
-          this.receivers.has(payload.from) &&
-          this.localStream
-        ) {
-          void this.offerToPeer(payload.from, true);
+        if (!this.receivers.has(payload.from)) {
+          return;
+        }
+        if (this.sessionActive && this.localStream) {
+          void this.offerToPeer(payload.from, true).catch(() => undefined);
+        } else if (this.persistentAuth) {
+          void (async () => {
+            await this.startSessionExplicit();
+            await this.offerToPeer(payload.from, true);
+          })().catch(() => undefined);
         }
       },
     });
@@ -1012,20 +1039,35 @@ class SecureMicService {
       videoEnabled: permissions.video,
       notice: 'Access allowed for this request.',
     });
-    if (this.sessionActive) {
+    if (this.sessionActive && this.localStream) {
       await this.setSenderAudioEnabled(permissions.audio);
-      try {
-        await this.setSenderVideoEnabled(permissions.video);
-      } catch {
-        // Keep approved audio live if camera cannot start right now.
+      if (permissions.video) {
+        try {
+          await this.setSenderVideoEnabled(true);
+        } catch {
+          // Keep approved audio live if camera cannot start right now.
+        }
+      } else {
+        await this.setSenderVideoEnabled(false).catch(() => undefined);
       }
       if (pending.receiverId) {
-        await this.offerToPeer(pending.receiverId);
+        const pc = this.peers.get(pending.receiverId);
+        const connected = pc && asPeer(pc).connectionState === 'connected';
+        await this.offerToPeer(pending.receiverId, !connected);
       }
     } else {
+      if (this.sessionActive && !this.localStream) {
+        this.sessionActive = false;
+      }
+      if (pending.receiverId) {
+        const existingPc = this.peers.get(pending.receiverId);
+        if (existingPc && asPeer(existingPc).connectionState !== 'connected') {
+          this.closePeer(pending.receiverId);
+        }
+      }
       await this.startSessionExplicit();
       if (pending.receiverId && !this.peers.has(pending.receiverId)) {
-        await this.offerToPeer(pending.receiverId);
+        await this.offerToPeer(pending.receiverId, true);
       }
     }
   }
@@ -1127,13 +1169,17 @@ class SecureMicService {
    * capturing; refuses to capture on Android if that fails.
    */
   async startSessionExplicit(): Promise<void> {
-    if (this.sessionActive) {
+    if (this.sessionActive && this.localStream) {
       return;
     }
     if (this.startingSessionPromise) {
       return this.startingSessionPromise;
     }
-    const task = this.startSessionExplicitInner();
+    const task = withWebRtcTimeout(
+      this.startSessionExplicitInner(),
+      25000,
+      'Could not initialize stream within 25s.',
+    );
     this.startingSessionPromise = task;
     try {
       await task;
@@ -1274,7 +1320,7 @@ class SecureMicService {
       );
       this.update({streamState: 'live'});
       for (const receiver of this.receivers.values()) {
-        await this.offerToPeer(receiver.deviceId);
+        await this.offerToPeer(receiver.deviceId, true).catch(() => undefined);
       }
     } catch (error) {
       // Keep the FGS alive when paired persistently: Android blocks
@@ -1389,8 +1435,12 @@ class SecureMicService {
       return null;
     }
     const existing = asStream(this.localStream).getAudioTracks()[0];
-    if (existing) {
+    if (existing && asTrack(existing).readyState !== 'ended') {
       return existing;
+    }
+    if (existing) {
+      stopAndReleaseTrack(existing);
+      asStream(this.localStream).removeTrack(existing);
     }
     if (!(await requestMicrophonePermission())) {
       this.update({connectionState: 'PERMISSION_REQUIRED', error: 'Microphone permission was denied.'});
@@ -1779,7 +1829,7 @@ class SecureMicService {
             remoteCameraAllowed: true,
           });
           await this.startSessionExplicit();
-          await this.offerToPeer(from);
+          await this.offerToPeer(from, true);
           const hasVideo =
             Boolean(this.localStream) &&
             asStream(this.localStream as MediaStream).getVideoTracks().length > 0;
@@ -1827,6 +1877,10 @@ class SecureMicService {
             asTrack(track).enabled = true;
             this.update({audioEnabled: true, muted: false});
           }
+          const pc = this.peers.get(from);
+          if (!pc || asPeer(pc).connectionState !== 'connected') {
+            await this.offerToPeer(from, true);
+          }
           break;
         }
         case 'AUDIO_OFF':
@@ -1844,6 +1898,10 @@ class SecureMicService {
             return;
           }
           asTrack(track).enabled = true;
+          const pc = this.peers.get(from);
+          if (!pc || asPeer(pc).connectionState !== 'connected') {
+            await this.offerToPeer(from, true);
+          }
           break;
         }
         case 'VIDEO_OFF':
@@ -2168,20 +2226,26 @@ class SecureMicService {
     if (!this.localStream || !this.signaling) {
       return;
     }
+    if (!this.signaling.connected) {
+      this.signaling.ensureConnected(true);
+    }
     const existingPc = this.peers.get(deviceId);
-    if (existingPc && !iceRestart) {
-      const st = asPeer(existingPc).signalingState;
-      // Offer already outstanding or negotiation in flight: a second
-      // createOffer/setLocalDescription is what produced duplicate
-      // offers at the receiver. Renegotiation re-enters via queue
-      // after the answer lands (state back to stable).
-      if (st === 'have-local-offer' || st === 'have-remote-offer') {
-        this.pendingOfferDevices.add(deviceId);
-        return;
-      }
-      if (asPeer(existingPc).connectionState === 'closed' ||
-          asPeer(existingPc).connectionState === 'failed') {
+    if (existingPc) {
+      const peerObj = asPeer(existingPc);
+      const st = peerObj.signalingState;
+      const cs = peerObj.connectionState;
+      if (cs === 'closed' || cs === 'failed') {
         this.closePeer(deviceId);
+      } else if (st === 'have-local-offer' || st === 'have-remote-offer') {
+        const sentAgeMs = Date.now() - (this.lastOfferSentAt.get(deviceId) ?? 0);
+        // If receiver never answered (>4s) or caller explicitly requested ICE restart
+        // while not yet connected, recycle the stuck peer so a fresh offer goes out.
+        if (cs !== 'connected' && (iceRestart || sentAgeMs > 4000)) {
+          this.closePeer(deviceId);
+        } else {
+          this.pendingOfferDevices.add(deviceId);
+          return;
+        }
       }
     }
     let pc = this.peers.get(deviceId);
@@ -2201,15 +2265,24 @@ class SecureMicService {
       if (!senderTrackIds.has(asTrack(track).id)) peer.addTrack(track, this.localStream);
     }
     this.update({trackDiag:'sender '+diagOf(this.localStream)});
-    const offer = await peer.createOffer({
-      offerToReceiveAudio: false,
-      offerToReceiveVideo: false,
-      iceRestart,
-    });
-    const sdp = capVideoBitrate(preferOpus(offer.sdp ?? '', this.settings?.audioQuality));
-    await peer.setLocalDescription(
-      new (rtc().RTCSessionDescription)({type: 'offer', sdp}),
+    const offer = await withWebRtcTimeout(
+      peer.createOffer({
+        offerToReceiveAudio: false,
+        offerToReceiveVideo: false,
+        iceRestart,
+      }),
+      8000,
+      'Peer createOffer timed out.',
     );
+    const sdp = capVideoBitrate(preferOpus(offer.sdp ?? '', this.settings?.audioQuality));
+    await withWebRtcTimeout(
+      peer.setLocalDescription(
+        new (rtc().RTCSessionDescription)({type: 'offer', sdp}),
+      ),
+      8000,
+      'Peer setLocalDescription timed out.',
+    );
+    this.lastOfferSentAt.set(deviceId, Date.now());
     this.signaling.sendOffer({
       sessionId: this.snapshot.sessionId ?? undefined,
       from: this.credentials?.deviceId ?? '',
@@ -2492,6 +2565,7 @@ class SecureMicService {
     // Only explicit Stop/Revoke (stopSessionExplicit) stops it.
     this.update({
       status: 'paired',
+      sessionId: null,
       connectionState: this.signaling?.connected ? 'ONLINE' : 'DISCONNECTED',
       receiverAudioOn: false,
       receiverVideoOn: false,
@@ -2521,6 +2595,7 @@ class SecureMicService {
     this.lastAnsweredOfferSdp.delete(deviceId);
     this.lastRemoteAnswerSdp.delete(deviceId);
     this.pendingOfferDevices.delete(deviceId);
+    this.lastOfferSentAt.delete(deviceId);
     const mt = this.mutedRecoveryTimers.get(deviceId);
     if (mt) { clearTimeout(mt); this.mutedRecoveryTimers.delete(deviceId); }
     const timer = this.reconnectTimers.get(deviceId);

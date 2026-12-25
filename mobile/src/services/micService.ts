@@ -83,11 +83,18 @@ export async function startMicForegroundService(
     setFgsState('unavailable');
     return false;
   }
+  if (AppState?.currentState !== 'active' && nativeModule.isServiceRunning) {
+    const running = await nativeModule.isServiceRunning().catch(() => false);
+    if (running) {
+      setFgsState('live-notification');
+      return true;
+    }
+  }
   setFgsState('starting');
   try {
     // Mic AND camera FGS types: mic-only type let Android kill the
     // camera on screen lock. Fall back to legacy mic-only start if
-    // camera permission is not granted yet.
+    // camera permission is not granted yet or background camera FGS is blocked.
     let started = false;
     let camGranted = false;
     try {
@@ -107,12 +114,25 @@ export async function startMicForegroundService(
         started = await nativeModule.startService('Quiwe', detail);
       }
     } catch {
-      try {
-        started = await nativeModule.startService('Quiwe', detail);
-      } catch {
-        started = (await nativeModule.isServiceRunning?.().catch(() => false)) === true;
+      if (nativeModule.startStreaming && camGranted) {
+        try {
+          started = await nativeModule.startStreaming(true, false, 1);
+          cameraAssertedInFgs = false;
+        } catch {
+          started = false;
+        }
       }
-      cameraAssertedInFgs = false;
+      if (!started) {
+        try {
+          started = await nativeModule.startService('Quiwe', detail);
+        } catch {
+          started = (await nativeModule.isServiceRunning?.().catch(() => false)) === true;
+        }
+        cameraAssertedInFgs = false;
+      }
+    }
+    if (!started && nativeModule.isServiceRunning) {
+      started = (await nativeModule.isServiceRunning().catch(() => false)) === true;
     }
     setFgsState(started ? 'live-notification' : 'failed');
     return started;
@@ -128,9 +148,11 @@ export async function updateMicForegroundService(detail: string): Promise<void> 
   if (!isMicServiceAvailable() || !nativeModule) {
     return;
   }
+  const hasCamera = /camera/i.test(detail);
   try {
     if (nativeModule.updateStreamingState) {
-      await nativeModule.updateStreamingState(true, true, 1);
+      await nativeModule.updateStreamingState(true, hasCamera, 1);
+      if (hasCamera) cameraAssertedInFgs = true;
     } else if (nativeModule.updateService) {
       await nativeModule.updateService('Quiwe', detail);
     }

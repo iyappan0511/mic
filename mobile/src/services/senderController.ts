@@ -242,7 +242,12 @@ class SenderController {
           if (nextState === 'active') {
             void this.refreshBatteryStatus();
             void checkPermissionsSilent()
-              .then(p => this.update({permissions: p}))
+              .then(p => {
+                this.update({permissions: p});
+                if (!p.microphone && this.state.persistentAuth) {
+                  void this.askPermissions();
+                }
+              })
               .catch(() => undefined);
             void ensureMicForegroundService(true);
             void secureMic.recoverMediaIfNeeded();
